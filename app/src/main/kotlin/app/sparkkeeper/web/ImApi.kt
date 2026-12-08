@@ -71,10 +71,15 @@ class ImApi(
   /** 建 / 取和 peerUid 的 1 对 1 会话 */
   suspend fun createConversation(selfUid: Long, peerUid: Long): Conversation {
     val body = Pb.Writer().message(609, Pb.Writer().int(1, CONVERSATION_ONE_TO_ONE).int(2, selfUid).int(2, peerUid))
+    // 建会话可以放心重试（同一对人只有一个会话），还没到发消息这一步，任何出错都算"没发出"
     val raw = try {
       transport.request(baseUrl + "v2/conversation/create", envelope(CMD_CREATE_CONVERSATION, body))
+    } catch (e: kotlinx.coroutines.CancellationException) {
+      throw e
     } catch (e: IOException) {
       throw NotSentException("建立会话时网络出错：${networkReason(e)}", retryable = true)
+    } catch (e: Exception) {
+      throw NotSentException("建立会话时出错：${e.message ?: e.javaClass.simpleName}", retryable = true)
     }
     rejectedBeforeHandling(raw, "建立会话")?.let { throw it }
     if (raw.code !in 200..299) throw NotSentException("建立会话时服务器出错（HTTP ${raw.code}）", retryable = true)
@@ -133,7 +138,8 @@ class ImApi(
       val why = send.checkMessage.ifEmpty { null } ?: res.errorDesc.ifEmpty { null } ?: "status=${send.status}"
       throw NotSentException("抖音拒绝了这条消息：$why")
     }
-    return send.serverMessageId.ifEmpty { "?" }
+    // 没有消息 ID 的"成功"不算数：可能是缺字段的回执，记为未确认
+    return send.serverMessageId.takeIf { it.isNotEmpty() && it != "0" } ?: throw UnknownResultException("发送接口没有返回消息 ID，无法确认是否发出")
   }
 
   /** 读自己的资料，顺便确认登录状态 */
@@ -197,7 +203,9 @@ class ImApi(
   private fun rejectedBeforeHandling(raw: Raw, what: String): NotSentException? =
     when {
       raw.code == 429 -> NotSentException("抖音提示请求太频繁（HTTP 429）", retryable = true)
-      raw.code in 400..499 -> NotSentException("抖音私信服务器拒绝了${what}请求（HTTP ${raw.code}），登录可能已失效", loginLikely = true)
+      raw.code == 401 || raw.code == 403 -> NotSentException("抖音私信服务器拒绝了${what}请求（HTTP ${raw.code}），登录可能已失效", loginLikely = true)
+      // 其它 4xx 多半是这个会话 / 参数的问题，只算这一个好友失败，不当成整个账号登录失效
+      raw.code in 400..499 -> NotSentException("抖音私信服务器拒绝了${what}请求（HTTP ${raw.code}）")
       raw.code in 200..299 && raw.bytes.isEmpty() -> NotSentException("抖音私信服务器返回空响应，登录可能已失效", loginLikely = true)
       else -> null
     }
@@ -369,14 +377,23 @@ class ImApi(
 }
 
 /** 用 HttpURLConnection 直接发。单元测试和网页打不开时兜底用。 */
-class HttpTransport(private val cookie: String, private val userAgent: String) : ImApi.Transport {
-  override suspend fun request(url: String, body: ByteArray?): ImApi.Raw = withContext(Dispatchers.IO) {
+class HttpTransport(private val cookieFor: suspend (url: String) -> String?, private val userAgent: String) : ImApi.Transport {
+  /** 单元测试用：所有地址都带同一串 cookie */
+  constructor(cookie: String, userAgent: String) : this({ _ -> cookie }, userAgent)
+
+  override suspend fun request(url: String, body: ByteArray?): ImApi.Raw {
+    // 按目标地址取 cookie，让 cookie 自己的域 / 路径规则生效，不把主站的整串带到别的主机
+    val cookie = cookieFor(url)
+    return send(url, body, cookie)
+  }
+
+  private suspend fun send(url: String, body: ByteArray?, cookie: String?): ImApi.Raw = withContext(Dispatchers.IO) {
     val conn = URL(url).openConnection() as HttpURLConnection
     try {
       conn.connectTimeout = 15_000
       conn.readTimeout = 20_000
       conn.instanceFollowRedirects = false
-      conn.setRequestProperty("Cookie", cookie)
+      if (!cookie.isNullOrEmpty()) conn.setRequestProperty("Cookie", cookie)
       conn.setRequestProperty("Origin", "https://www.douyin.com")
       conn.setRequestProperty("Referer", "https://www.douyin.com/")
       conn.setRequestProperty("User-Agent", userAgent)

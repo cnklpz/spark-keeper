@@ -174,7 +174,13 @@ private fun RunDetail(r: RunRecord, state: AppState, model: AppModel, onDone: ()
     }
     val list = items
     // 同一个好友只算最后一条（重试过的不重复列）
-    val failedTargets = list.orEmpty().filter { it.status == ItemStatus.FAILED }.mapNotNull { retryTarget(it, friends, state.day) }.distinctBy { it.id }
+    // 批量重试只重发确定失败的：之后又发过一次、结果未确认的不算在内，免得一天收到两条
+    val failedTargets =
+      list.orEmpty()
+        .filter { it.status == ItemStatus.FAILED }
+        .mapNotNull { retryTarget(it, friends, state.day) }
+        .filter { it.todayState(state.day) != TodayState.UNCERTAIN }
+        .distinctBy { it.id }
     if (failedTargets.isNotEmpty()) {
       Column(Modifier.padding(horizontal = SparkSpace.page, vertical = SparkSpace.s)) {
         SparkButton(
@@ -223,9 +229,11 @@ private fun RunDetail(r: RunRecord, state: AppState, model: AppModel, onDone: ()
               }
               val target = retryTarget(item, friends, state.day)
               if (target != null) {
+                // 按好友现在的状态决定要不要先确认：这条记录是失败，但之后那次可能结果未确认
+                val askFirst = item.status == ItemStatus.UNCERTAIN || target.todayState(state.day) == TodayState.UNCERTAIN
                 SparkButton(
-                  if (item.status == ItemStatus.UNCERTAIN) "再发一次" else "重试",
-                  { if (item.status == ItemStatus.UNCERTAIN) confirmUncertain = target else retry(listOf(target.id)) },
+                  if (askFirst) "再发一次" else "重试",
+                  { if (askFirst) confirmUncertain = target else retry(listOf(target.id)) },
                   Modifier.padding(top = 8.dp),
                   kind = ButtonKind.Secondary,
                   size = ButtonSize.Small,

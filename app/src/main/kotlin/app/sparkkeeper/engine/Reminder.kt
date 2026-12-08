@@ -16,7 +16,6 @@ import androidx.work.ExistingWorkPolicy
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
-import app.sparkkeeper.MainActivity
 import app.sparkkeeper.R
 import app.sparkkeeper.core.Days
 import app.sparkkeeper.data.Db
@@ -40,24 +39,29 @@ object Reminder {
   private const val CHANNEL = "reminder"
   private const val NOTIFICATION_ID = 1001
   const val ACTION_RUN = "app.sparkkeeper.action.RUN"
+  /** AndroidManifest 里不导出的 activity-alias，通知只通过它打开 App */
+  const val RUN_ALIAS = "app.sparkkeeper.RunFromReminder"
 
   /** 按设置安排下一次提醒；关掉时取消。App 启动和改设置时都会调用。 */
-  fun schedule(context: Context, settings: Settings) {
+  fun schedule(context: Context, settings: Settings, afterFiring: Boolean = false) {
     val wm = WorkManager.getInstance(context)
     if (!settings.reminderEnabled) {
       wm.cancelUniqueWork(WORK)
       return
     }
-    val delay = delayUntil(settings.reminderMinute, LocalDateTime.now(ZoneId.systemDefault()))
+    val delay = delayUntil(settings.reminderMinute, LocalDateTime.now(ZoneId.systemDefault()), if (afterFiring) 30 else 0)
     val request = OneTimeWorkRequestBuilder<ReminderWorker>().setInitialDelay(delay.toMillis(), TimeUnit.MILLISECONDS).build()
     wm.enqueueUniqueWork(WORK, ExistingWorkPolicy.REPLACE, request)
   }
 
-  /** 距离下一个"每天 minuteOfDay"还有多久（手机本地时间）；正好是现在或已过则排到明天 */
-  fun delayUntil(minuteOfDay: Int, now: LocalDateTime): Duration {
+  /**
+   * 距离下一个"每天 minuteOfDay"还有多久（手机本地时间）；正好是现在或已过则排到明天。
+   * 提醒刚响完再排时传 [leadSec]=30，免得提早几秒被唤醒又排到今天；App 启动时按真实时间算，不跳过今天的。
+   */
+  fun delayUntil(minuteOfDay: Int, now: LocalDateTime, leadSec: Long = 0): Duration {
     val time = LocalTime.of(minuteOfDay / 60, minuteOfDay % 60)
     var next = LocalDateTime.of(now.toLocalDate(), time)
-    if (!next.isAfter(now.plusSeconds(30))) next = LocalDateTime.of(now.toLocalDate().plusDays(1), time)
+    if (!next.isAfter(now.plusSeconds(leadSec))) next = LocalDateTime.of(now.toLocalDate().plusDays(1), time)
     return Duration.between(now, next)
   }
 
@@ -78,7 +82,7 @@ object Reminder {
     if (!canNotify(context)) return
     ensureChannel(context)
     val intent =
-      Intent(context, MainActivity::class.java).apply {
+      Intent().setClassName(context, RUN_ALIAS).apply {
         action = ACTION_RUN
         flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
       }
@@ -112,18 +116,21 @@ class ReminderWorker(context: Context, params: WorkerParameters) : CoroutineWork
     val demo = prefs.getBoolean("demoMode", false)
     if (!enabled) return Result.success()
     if (!demo) {
-      val (pending, accounts) =
-        withContext(Dispatchers.IO) {
-          Db(applicationContext).use { db ->
-            val views = db.accountViews(Days.dayOf()).filter { it.account.enabled && it.usable && it.pendingToday > 0 }
-            views.sumOf { it.pendingToday } to views.size
+      // 读库偶尔失败也不能断掉之后的提醒：这次没提醒成，照样排明天的
+      runCatching {
+        val (pending, accounts) =
+          withContext(Dispatchers.IO) {
+            Db(applicationContext).use { db ->
+              val views = db.accountViews(Days.dayOf()).filter { it.account.enabled && it.usable && it.pendingToday > 0 }
+              views.sumOf { it.pendingToday } to views.size
+            }
           }
-        }
-      if (pending > 0) Reminder.show(applicationContext, pending, accounts)
+        if (pending > 0) Reminder.show(applicationContext, pending, accounts)
+      }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it else android.util.Log.w("SkReminder", "提醒没发出：$it") }
     }
     // 安排明天的
     val minute = prefs.getInt("reminderMinute", Settings().reminderMinute)
-    Reminder.schedule(applicationContext, Settings(reminderEnabled = true, reminderMinute = minute))
+    Reminder.schedule(applicationContext, Settings(reminderEnabled = true, reminderMinute = minute), afterFiring = true)
     return Result.success()
   }
 }

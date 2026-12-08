@@ -70,8 +70,13 @@ class WebTransport private constructor(private val session: WebSession) : ImApi.
     val b64 = body?.let { Base64.encodeToString(it, Base64.NO_WRAP) }
     try {
       session.evaluateRaw(startScript(id, url, b64))
+    } catch (e: kotlinx.coroutines.CancellationException) {
+      throw e
+    } catch (e: java.util.concurrent.TimeoutException) {
+      // 回调超时不代表脚本没跑：请求可能已经发出去了
+      throw IOException("隐藏网页没响应，请求可能已经发出：${e.message}")
     } catch (e: Exception) {
-      // 脚本都没跑起来，请求肯定没发
+      // 会话已关闭等：脚本都没交给页面，请求肯定没发
       throw ImApi.ConnectFailedException("隐藏网页没响应：${e.message ?: e.javaClass.simpleName}")
     }
     val result = withTimeoutOrNull(REQUEST_TIMEOUT_MS) {
@@ -89,8 +94,8 @@ class WebTransport private constructor(private val session: WebSession) : ImApi.
     } ?: throw IOException("请求 ${REQUEST_TIMEOUT_MS / 1000} 秒没有结果")
     if (result.has("err")) {
       val msg = result.optString("err")
-      // 浏览器自己知道已经断网：请求根本没出手机
-      if (result.has("early") || result.optBoolean("offline")) throw ImApi.ConnectFailedException(if (result.optBoolean("offline")) "手机没有网络（$msg）" else msg)
+      // 脚本里同步抛错，或者还没收到响应头时浏览器已知断网：请求没出手机。收到响应头之后才断的，服务端可能已经处理了
+      if (result.has("early") || (result.optBoolean("offline") && result.optInt("sent") == 0)) throw ImApi.ConnectFailedException(if (result.optBoolean("offline")) "手机没有网络（$msg）" else msg)
       // fetch 失败可能是断网，也可能是服务端已处理但跨域读不到结果，分不清
       throw IOException("网络请求失败（$msg）")
     }

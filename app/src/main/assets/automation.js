@@ -78,8 +78,11 @@
     var el = inner.length ? inner[0] : titleEl;
     var clone = el.cloneNode(true);
     all(NAME_NOISE, clone).forEach(function (n) { n.remove(); });
-    var raw = textOf(clone) || textOf(el);
-    var hasStreak = !!row.querySelector(SEL.rowStreak);
+    var stripped = textOf(clone);
+    var raw = stripped || textOf(el);
+    // 角标元素已经从克隆里删掉了，剩下的结尾数字是昵称自己的（"Tom 2"）；
+    // 只有删完什么都不剩、只能用原文时，才可能混进火花天数
+    var hasStreak = !stripped && !!row.querySelector(SEL.rowStreak);
     return cleanName(raw, hasStreak) || raw;
   }
 
@@ -492,10 +495,167 @@
     return { rect: visible(panel) ? rectOf(panel) : null };
   }
 
+  // ── App 自己的登录界面：读登录表单的状态、清空 / 兜底填写输入框 ──
+  // 打字和点按钮都由 App 用真实的输入法 / 触摸完成；滑块之类的验证不碰，交给用户在网页里自己做。
+  var LOGIN_ERROR_WORDS = /错误|失败|频繁|稍后|不正确|有误|过期|异常|上限|不存在|无效|不支持|违规|封禁/;
+  function loginInputs() {
+    var panel = document.getElementById('douyin_login_comp_flat_panel');
+    if (!panel) return null;
+    return {
+      panel: panel,
+      phone: document.getElementById('normal-input') || panel.querySelector('input[placeholder*="手机号"]'),
+      code: document.getElementById('button-input') || panel.querySelector('input[placeholder*="验证码"]'),
+      submit: document.getElementById('douyin_login_comp_btn_id')
+    };
+  }
+  function loginSendButton(code) {
+    var box = code ? code.parentElement : null;
+    for (var i = 0; i < 4 && box; i++) {
+      var hit = all('span, div, button, a', box).filter(function (el) {
+        return el.children.length === 0 && visible(el) && /获取验证码|重新(获取|发送)|\d+\s*(s|秒)/.test(textOf(el));
+      });
+      if (hit.length) return hit[0];
+      box = box.parentElement;
+    }
+    return null;
+  }
+  function loginError(panel, skip) {
+    var pool = all('*', panel).concat(all('[class*="toast"], [class*="Toast"], [role="alert"]'));
+    for (var i = 0; i < pool.length; i++) {
+      var el = pool[i];
+      if (el.children.length > 0 || !visible(el)) continue;
+      // "获取验证码"按钮可点时是红字，登录按钮是红底白字，都不是错误
+      if (skip && skip.some(function (s) { return s && (s === el || s.contains(el) || el.contains(s)); })) continue;
+      var t = textOf(el);
+      if (!t || t.length > 60 || el.closest('a')) continue;
+      var c = getComputedStyle(el).color.match(/\d+(\.\d+)?/g) || [];
+      var red = c.length >= 3 && +c[0] > 190 && +c[1] < 110 && +c[2] < 120;
+      if (LOGIN_ERROR_WORDS.test(t) || (red && t.length > 3)) return t;
+    }
+    return null;
+  }
+  function loginForm() {
+    var f = loginInputs();
+    if (!f || !visible(f.panel) || !f.phone || !f.code || !f.submit) return { ok: false };
+    var send = loginSendButton(f.code);
+    if (!send) return { ok: false };
+    return {
+      ok: true,
+      phone: visible(f.phone) ? rectOf(f.phone) : null,
+      code: visible(f.code) ? rectOf(f.code) : null,
+      send: rectOf(send),
+      sendText: textOf(send),
+      submit: rectOf(f.submit),
+      phoneValue: f.phone.value || '',
+      codeValue: f.code.value || '',
+      error: loginError(f.panel, [send, f.submit, f.phone, f.code])
+    };
+  }
+  /** 清空（value 为空串）或直接写入输入框，并让它获得焦点。用 React 认得的原生 setter + input 事件 */
+  function setLoginInput(which, value) {
+    var f = loginInputs();
+    var el = f ? (which === 'phone' ? f.phone : f.code) : null;
+    if (!el) return null;
+    el.focus();
+    var desc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
+    desc.set.call(el, value);
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+    return el.value;
+  }
+
+  // ── 「在网页里查看」：把私信页排成手机 App 的样子 ──
+  // 页面仍按 1366 宽布局；私信容器固定铺满屏幕、按屏幕宽度 zoom 放大，单栏显示：
+  // 先是会话列表，点一个会话后整屏显示聊天，左上角返回。抖音的私信是深色主题，整体反色成浅色，图片再反回来。
+  var VIEW_INV = 'invert(1) hue-rotate(180deg)';
+  var VIEW_ROOT = '#imSaasContainerId';
+  function viewCss(z, w, h) {
+    var R = VIEW_ROOT;
+    return [
+      'html,body{overflow:hidden!important}',
+      R + '{position:fixed!important;left:0!important;top:0!important;right:auto!important;bottom:auto!important;margin:0!important;' +
+        'width:' + w + 'px!important;height:' + h + 'px!important;zoom:' + z + ';z-index:2147483000!important;background:#000!important;filter:' + VIEW_INV + '}',
+      R + ' img,' + R + ' video,' + R + ' canvas{filter:' + VIEW_INV + '}',
+      R + ' *{scrollbar-width:none!important}',
+      R + ' ::-webkit-scrollbar{display:none!important}',
+      R + '>.semi-resizable-resizable{width:100%!important;max-width:none!important;min-width:0!important;flex:1 1 auto!important}',
+      R + ':not(.sk-chat)>[class*="componentsRightPanelwrapper"]{display:none!important}',
+      R + '.sk-chat>.semi-resizable-resizable{display:none!important}',
+      R + '.sk-chat>[class*="componentsRightPanelwrapper"]{left:0!important;width:100%!important;max-width:none!important}',
+      // 标题栏左边让出返回按钮的位置
+      R + '.sk-chat [class*="RightPanelHeaderconvHeader"]{padding-left:40px!important}',
+      // 自己发的：黑底白字；对方的：浅灰底（反色前的颜色）
+      R + ' [class*="MessageItemTextisFromMe"] [class*="bubbleContent"]{background:#fff!important}',
+      R + ' [class*="MessageItemTextisFromMe"] [class*="bubbleContent"] *{color:#000!important}',
+      R + ' [class*="MessageItemText"]:not([class*="isFromMe"]) [class*="bubbleContent"],' + R + ' [class*="Sharecard"]{background:#141414!important}',
+      '#sk-view-back{display:none;position:absolute;left:0;top:0;width:44px;height:60px;z-index:10;border:0;padding:0;margin:0;background:transparent;cursor:pointer;-webkit-tap-highlight-color:transparent}',
+      R + '.sk-chat #sk-view-back{display:block}',
+      '#sk-view-back:active{background:rgba(255,255,255,.08)}',
+      '#sk-view-back svg{width:22px;height:22px;margin:15px 0 0 12px;display:block}'
+    ].join(String.fromCharCode(10));
+  }
+  function viewOpenChat(e) {
+    var t = e.target;
+    if (!t || !t.closest) return;
+    if (t.closest(SEL.row) || t.closest(SEL.searchItem) || t.closest(SEL.searchItemChat)) {
+      var root = document.querySelector(VIEW_ROOT);
+      if (root) root.classList.add('sk-chat');
+      // 打开会话时抖音会自动聚焦输入框、弹出键盘；查看用不着，刚打开的这一会儿把焦点拿掉（之后用户自己点输入框照常）
+      [60, 400, 1000].forEach(function (ms) {
+        setTimeout(function () {
+          var a = document.activeElement;
+          if (a && a !== document.body && (a.isContentEditable || a.tagName === 'TEXTAREA') && a.blur) a.blur();
+        }, ms);
+      });
+    }
+  }
+  function viewBack() {
+    var root = document.querySelector(VIEW_ROOT);
+    if (!root || !root.classList.contains('sk-chat')) return false;
+    root.classList.remove('sk-chat');
+    return true;
+  }
+  function styleView() {
+    var root = document.querySelector(VIEW_ROOT);
+    if (!root || !document.head || !screen.width) return { ok: false, chat: false };
+    var z = innerWidth / screen.width;
+    var w = Math.round(innerWidth / z);
+    var h = Math.floor(innerHeight / z);
+    var st = document.getElementById('sk-view-style');
+    if (!st) {
+      st = document.createElement('style');
+      st.id = 'sk-view-style';
+      document.head.appendChild(st);
+    }
+    var css = viewCss(z, w, h);
+    if (st.textContent !== css) st.textContent = css;
+    if (!window.__skViewHooked) {
+      window.__skViewHooked = 1;
+      document.addEventListener('click', viewOpenChat, true);
+      // 键盘弹出 / 收起时高度变了，跟着改
+      window.addEventListener('resize', function () { if (document.getElementById('sk-view-style')) styleView(); });
+    }
+    if (!document.getElementById('sk-view-back')) {
+      var b = document.createElement('button');
+      b.id = 'sk-view-back';
+      b.type = 'button';
+      b.setAttribute('aria-label', '返回会话列表');
+      // 反色前画白色，显示出来是黑色
+      b.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"/></svg>';
+      b.addEventListener('click', function (e) { e.preventDefault(); e.stopPropagation(); viewBack(); }, true);
+      root.appendChild(b);
+    }
+    return { ok: true, chat: root.classList.contains('sk-chat') };
+  }
+
   window.__sk = {
     version: 1,
     probe: probe,
     styleLogin: styleLogin,
+    styleView: styleView,
+    loginForm: loginForm,
+    setLoginInput: setLoginInput,
+    viewBack: viewBack,
     scan: scan,
     scroll: scroll,
     editor: editor,

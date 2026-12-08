@@ -116,7 +116,8 @@ class MainActivity : ComponentActivity() {
   }
 
   private fun handleIntent(intent: Intent?) {
-    if (intent?.action == Reminder.ACTION_RUN) {
+    // 只认通知走的那个不导出的入口；外部应用带同样的 action 启动 MainActivity 不会触发发送
+    if (intent?.action == Reminder.ACTION_RUN && intent.component?.className == Reminder.RUN_ALIAS) {
       intent.action = null
       model.requestAutoRun()
     }

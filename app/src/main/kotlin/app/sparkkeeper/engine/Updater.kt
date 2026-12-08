@@ -152,9 +152,10 @@ object Updater {
         if (!part.renameTo(target)) throw IOException("保存安装包失败")
         target
       } catch (e: IOException) {
-        part.delete()
         throw IOException(readable(e), e)
       } finally {
+        // 失败、取消都会走到这里：没改名成功的半截文件一律删掉
+        if (part.exists()) part.delete()
         conn.disconnect()
       }
     }
@@ -184,21 +185,31 @@ object Updater {
     val flags = if (Build.VERSION.SDK_INT >= 28) PackageManager.GET_SIGNING_CERTIFICATES else PackageManager.GET_SIGNATURES
     val archive = pm.getPackageArchiveInfo(file.path, flags) ?: return "下载的文件不是有效的安装包，请重试"
     if (archive.packageName != context.packageName) return "安装包不是火花管家，已停止安装"
-    val installed = runCatching { pm.getPackageInfo(context.packageName, flags) }.getOrNull() ?: return null
+    // 下面任何一项读不到都按校验失败处理，不放行
+    val installed = runCatching { pm.getPackageInfo(context.packageName, flags) }.getOrNull() ?: return "读不到现在装的版本信息，已停止安装"
     if (PackageInfoCompat.getLongVersionCode(archive) <= PackageInfoCompat.getLongVersionCode(installed)) return "安装包的版本不比现在的新"
-    val a = signers(archive)
-    val b = signers(installed)
-    if (a.isNotEmpty() && b.isNotEmpty() && a.intersect(b).isEmpty()) {
-      return "安装包的签名和现在装的不一样（比如现在装的是自己编译的版本），系统不允许直接覆盖。请到 GitHub 下载后先卸载再安装"
+    val installedNow = signers(installed, current = true)
+    val archiveNow = signers(archive, current = true)
+    if (installedNow.isEmpty() || archiveNow.isEmpty()) return "读不到安装包的签名，已停止安装"
+    val ok =
+      if (installedNow.size > 1 || archiveNow.size > 1) archiveNow == installedNow // 多签名：两边必须完全一样
+      else installedNow.all { it in archiveNow || it in signers(archive, current = false) } // 单签名：新包的签名谱系里要有现在的签名（支持轮换）
+    if (!ok) {
+      return "安装包的签名和现在装的不一样（比如现在装的是自己编译的版本），系统不允许直接覆盖。" +
+        "想保留账号和记录，请继续用同一来源的版本；改装 GitHub 版本要先卸载，会清空这台手机上的抖音登录、好友勾选、文案和发送记录"
     }
     return null
   }
 
+  /** 签名证书的 SHA-256。current=true 取当前签名，false 取签名谱系（含轮换前的旧证书） */
   @Suppress("DEPRECATION")
-  private fun signers(info: PackageInfo): Set<String> {
+  private fun signers(info: PackageInfo, current: Boolean): Set<String> {
     val sigs =
-      if (Build.VERSION.SDK_INT >= 28) info.signingInfo?.let { if (it.hasMultipleSigners()) it.apkContentsSigners else it.signingCertificateHistory }
-      else info.signatures
+      if (Build.VERSION.SDK_INT >= 28) {
+        info.signingInfo?.let { if (it.hasMultipleSigners() || current) it.apkContentsSigners else it.signingCertificateHistory }
+      } else {
+        info.signatures
+      }
     return sigs.orEmpty().map { MessageDigest.getInstance("SHA-256").digest(it.toByteArray()).joinToString("") { b -> "%02x".format(b) } }.toSet()
   }
 

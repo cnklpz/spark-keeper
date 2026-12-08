@@ -151,7 +151,8 @@ private fun FriendsContent(
   val syncing = state.sync?.takeIf { it.accountId == accId }
   val day = state.day
 
-  val all = friends.orEmpty()
+  // 切换账号时新查询返回前，collectAsState 还拿着上一个账号的结果：只认当前账号的，免得"全不选"之类改到别的账号
+  val all = remember(friends, accId) { friends.orEmpty().filter { it.accountId == accId } }
   val q = TextMatch.normalize(query.text).lowercase()
   val shown = remember(all, filter, q, day) { all.filter { it.matches(filter, day) && (q.isEmpty() || TextMatch.normalize(it.name).lowercase().contains(q)) } }
   val counts = remember(all, day) { FriendFilter.entries.associateWith { f -> all.count { it.matches(f, day) } } }

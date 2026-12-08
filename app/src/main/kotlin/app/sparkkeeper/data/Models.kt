@@ -18,6 +18,8 @@ data class Account(
   val lastLoginAt: Long?,
   val lastSyncAt: Long?,
   val createdAt: Long,
+  /** 实际登录的抖音 uid（发送时读到才有） */
+  val douyinUid: String? = null,
 )
 
 /** 账号加上首页要显示的今日统计 */

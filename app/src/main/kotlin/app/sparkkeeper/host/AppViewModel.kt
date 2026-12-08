@@ -182,7 +182,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app), AppModel {
       return
     }
     viewModelScope.launch {
-      runCatching { WebProfiles.delete(accountId) }
+      val demo = repo.settings.value.demoMode
+      runCatching { WebProfiles.delete(accountId, demoOrigin = if (demo) app.sparkkeeper.web.ChatConfig.demo().origin else null) }
       repo.write { it.deleteAccount(accountId) }
       say("账号已删除")
     }
@@ -199,6 +200,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app), AppModel {
   override fun reloadBrowser() = engine.reloadBrowser()
 
   override fun fitBrowser() = engine.fitBrowser()
+
+  override fun loginSendCode(phone: String) = engine.loginSendCode(phone)
+
+  override fun loginSubmit(code: String) = engine.loginSubmit(code)
+
+  override fun loginUseWeb() = engine.loginUseWeb()
 
   // ── 好友 ──
 
@@ -379,5 +386,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app), AppModel {
 
   override fun onCleared() {
     engine.setHost(null)
+    repo.close()
   }
 }

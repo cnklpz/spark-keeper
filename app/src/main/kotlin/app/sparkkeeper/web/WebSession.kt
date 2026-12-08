@@ -103,6 +103,9 @@ class WebSession private constructor(
      * 这样页面检查一次就满意了，不会和我们来回改。
      * 1.0.2 用的是"页面一改就改回来"，碰上自己也维护 viewport 的页面会两边无限互改，把网页卡死。
      */
+    /** 主框架允许停留的域名（含子域名）：抖音本身和登录 / 验证会跳转到的字节系域名 */
+    private val ALLOWED_HOSTS = listOf("douyin.com", "iesdouyin.com", "amemv.com", "snssdk.com", "bytedance.com", "zijieapi.com", "toutiao.com")
+
     internal const val VIEWPORT_JS =
       "(function(){if(window.__skVp){window.__skVp();return;}var C=\"width=1366, minimum-scale=0.05, maximum-scale=4, user-scalable=yes\";function lock(m){if(m.__skLocked)return;m.__skLocked=1;var sa=m.setAttribute,ga=m.getAttribute,ra=m.removeAttribute,fake=ga.call(m,\"content\");var isC=function(n){return String(n).toLowerCase()===\"content\"};try{Object.defineProperty(m,\"content\",{get:function(){return fake==null?\"\":fake},set:function(v){fake=String(v)},configurable:true});}catch(e){}m.setAttribute=function(n,v){if(isC(n)){fake=String(v);return;}return sa.call(m,n,v);};m.getAttribute=function(n){return isC(n)?fake:ga.call(m,n);};m.removeAttribute=function(n){if(isC(n)){fake=null;return;}return ra.call(m,n);};if(ga.call(m,\"content\")!==C)sa.call(m,\"content\",C);}function f(){var h=document.head||document.documentElement;if(!h)return;var ms=document.querySelectorAll(\"meta[name=viewport]\");if(!ms.length){var m=document.createElement(\"meta\");m.name=\"viewport\";h.insertBefore(m,h.firstChild);lock(m);}else for(var i=0;i<ms.length;i++)lock(ms[i]);var hd=document.head;if(hd&&!hd.__skObs){hd.__skObs=1;try{new MutationObserver(function(list){for(var i=0;i<list.length;i++){var a=list[i].addedNodes;for(var j=0;j<a.length;j++){var n=a[j];if(n.nodeType===1&&n.tagName===\"META\"&&String(n.getAttribute(\"name\")).toLowerCase()===\"viewport\")lock(n);}}}).observe(hd,{childList:true});}catch(e){}}}window.__skVp=f;f();document.addEventListener(\"DOMContentLoaded\",f);window.addEventListener(\"load\",f);})();"
 
@@ -193,7 +196,21 @@ class WebSession private constructor(
     override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
       // 唤起抖音 App 之类的自定义协议一律拦下不处理
       val scheme = request.url.scheme?.lowercase()
-      return scheme != "http" && scheme != "https"
+      if (scheme != "http" && scheme != "https") return true
+      if (!request.isForMainFrame) return false
+      // 主框架只留在抖音（和登录要经过的字节系域名）里。聊天里点开的站外链接交给系统浏览器，
+      // 免得站外页面出现在"登录 / 查看"界面里，或者被当成抖音页面去判断登录、同步好友
+      val host = request.url.host?.lowercase() ?: return true
+      if (isAllowedHost(host)) return false
+      runCatching { view.context.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, request.url).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)) }
+      return true
+    }
+
+    private fun isAllowedHost(host: String): Boolean {
+      val own = runCatching { java.net.URI(config.origin).host?.lowercase() }.getOrNull()
+      if (host == own) return true
+      if (config.demo) return false
+      return ALLOWED_HOSTS.any { host == it || host.endsWith(".$it") }
     }
 
     override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {

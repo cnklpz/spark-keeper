@@ -28,6 +28,13 @@
             </intent-filter>
         </activity>
 
+        <!-- 每日提醒的通知从这里进来才会自动续火花。不导出：别的应用启动不了它，
+             直接启动 MainActivity 也只会打开界面 -->
+        <activity-alias
+            android:name=".RunFromReminder"
+            android:exported="false"
+            android:targetActivity=".MainActivity" />
+
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.files"

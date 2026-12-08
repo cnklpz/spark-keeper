@@ -94,6 +94,75 @@ class ChatDriver(private val session: WebSession) {
       null
     }
 
+  /** 抖音网页登录表单的状态（CSS 像素坐标） */
+  data class LoginForm(
+    val phone: RectF?,
+    val code: RectF?,
+    val send: RectF,
+    val sendText: String,
+    val submit: RectF,
+    val phoneValue: String,
+    val codeValue: String,
+    val error: String?,
+  ) {
+    /** "获取验证码"按钮在倒计时（验证码已经发出）时返回剩余秒数 */
+    val resendIn: Int? get() = Regex("""(\d+)\s*(s|秒)""").find(sendText)?.groupValues?.get(1)?.toIntOrNull()
+  }
+
+  /** 读登录表单；没有登录框、或表单结构认不出来时返回 null（这时只能用网页登录） */
+  suspend fun loginForm(): LoginForm? =
+    try {
+      val o = callObject("loginForm()")
+      if (!o.optBoolean("ok")) null
+      else LoginForm(o.rect("phone"), o.rect("code"), o.rect("send") ?: return null, o.optString("sendText"), o.rect("submit") ?: return null, o.optString("phoneValue"), o.optString("codeValue"), o.str("error"))
+    } catch (e: Exception) {
+      if (e is CancellationException || e is SessionClosedException) throw e
+      null
+    }
+
+  /**
+   * 往登录框的手机号 / 验证码输入框里填字：先清空，点一下输入框，再用输入法提交文字（和真人打字一样）。
+   * 输入法没生效时退回直接写值。返回输入框里最终的内容（去掉空格）是否和要填的一致。
+   */
+  suspend fun fillLogin(which: String, value: String): Boolean {
+    session.call("setLoginInput(${JSONObject.quote(which)}, '')")
+    val rect = loginForm()?.let { if (which == "phone") it.phone else it.code } ?: return false
+    session.tap(rect.centerX().toDouble(), rect.centerY().toDouble())
+    pause(150, 250)
+    session.commitText(value)
+    pause(200)
+    fun digits(s: String?) = s.orEmpty().filter { it.isLetterOrDigit() }
+    val now = loginForm()?.let { if (which == "phone") it.phoneValue else it.codeValue }
+    if (digits(now) == digits(value)) return true
+    val forced = session.call("setLoginInput(${JSONObject.quote(which)}, ${JSONObject.quote(value)})") as? String
+    return digits(forced) == digits(value)
+  }
+
+  /** 真实触摸点一下某个区域的中心 */
+  suspend fun tapRect(rect: RectF) = session.tap(rect.centerX().toDouble(), rect.centerY().toDouble())
+
+  /**
+   * 「在网页里查看」时把私信页排成手机 App 的单栏样子（重复调用没关系，键盘弹出后也会跟着改尺寸）。
+   * 返回 null 表示没排成（私信容器没找到 / 页面在跳转），这时保持电脑版页面；否则返回现在是不是在看某个聊天。
+   */
+  suspend fun styleView(): Boolean? =
+    try {
+      val o = callObject("styleView()")
+      if (o.optBoolean("ok")) o.optBoolean("chat") else null
+    } catch (e: Exception) {
+      if (e is CancellationException || e is SessionClosedException) throw e
+      null
+    }
+
+  /** 正在看某个聊天时回到会话列表，返回 true；本来就在列表（或没排版）返回 false */
+  suspend fun viewBack(): Boolean =
+    try {
+      session.call("viewBack()") == true
+    } catch (e: Exception) {
+      if (e is CancellationException) throw e
+      false
+    }
+
   suspend fun pageState(): PageProbe {
     val cookie = runCatching { session.hasSessionCookie() }.getOrDefault(false)
     val dom = try {
@@ -196,6 +265,10 @@ class ChatDriver(private val session: WebSession) {
   /** 把会话列表滚到顶（top）或往下滚一段（down），返回是否真的滚动了 */
   private suspend fun scroll(to: String): Boolean = callObject("scroll('$to')").optBoolean("moved")
 
+  /** 上一次 [scrapeFriends] 是不是确实滚到了底。到了条数 / 轮数上限就是 false，这时没读到的会话不能当成"不见了" */
+  var lastScrapeComplete = true
+    private set
+
   /** 从上到下滚完虚拟列表收集所有会话；onProgress 回调当前已收集的数量 */
   suspend fun scrapeFriends(limit: Int = 500, onProgress: (Int) -> Unit = {}): List<ScrapedFriend> {
     // 等会话列表渲染出来（最多 12 秒，等不到也照常往下走）
@@ -218,6 +291,8 @@ class ChatDriver(private val session: WebSession) {
     val namePositions = HashMap<String, MutableSet<String>>()
     var stuck = 0
     var round = 0
+    var reachedEnd = false
+    lastScrapeComplete = false
     while (round++ < 400 && seen.size < limit) {
       for (row in scan(null).rows) {
         val key = row.extId ?: "name:${row.name}"
@@ -232,10 +307,14 @@ class ChatDriver(private val session: WebSession) {
         pause(350, 600)
       } else {
         // 到底后前端会延迟加载下一页，多等两轮确认真的没有了
-        if (++stuck >= 3) break
+        if (++stuck >= 3) {
+          reachedEnd = true
+          break
+        }
         delay(1000)
       }
     }
+    lastScrapeComplete = reachedEnd
     try {
       scroll("top")
     } catch (e: Exception) {

@@ -29,9 +29,15 @@ object WebProfiles {
    * 要到下次进程启动才能真正删掉。所以这里删不掉时退而清空它的 cookie 和网页存储（登录态立即失效），
    * 残留的空 Profile 由 [purgeOrphans] 在下次启动时清理。
    */
-  fun delete(accountId: Long) {
+  fun delete(accountId: Long, demoOrigin: String? = null) {
     WebSession.destroyAllFor(accountId)
     if (!multiProfileSupported()) {
+      // 老 WebView 所有账号共用一份 cookie。删演示账号时只清演示域名的，不能把真实账号的登录一起清掉
+      if (demoOrigin != null) {
+        expireCookies(CookieManager.getInstance(), demoOrigin)
+        WebStorage.getInstance().deleteOrigin(demoOrigin)
+        return
+      }
       CookieManager.getInstance().apply { removeAllCookies(null); flush() }
       WebStorage.getInstance().deleteAllData()
       return
@@ -47,6 +53,13 @@ object WebProfiles {
     val profile = store.getProfile(name) ?: return
     profile.cookieManager.apply { removeAllCookies(null); flush() }
     profile.webStorage.deleteAllData()
+  }
+
+  /** 把某个站点下能读到的 cookie 都设成已过期 */
+  private fun expireCookies(cm: CookieManager, origin: String) {
+    val names = cm.getCookie(origin).orEmpty().split(';').map { it.substringBefore('=').trim() }.filter { it.isNotEmpty() }
+    for (n in names) cm.setCookie(origin, "$n=; Max-Age=0; Path=/")
+    cm.flush()
   }
 
   /**

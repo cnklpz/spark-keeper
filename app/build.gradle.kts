@@ -17,8 +17,8 @@ android {
     minSdk = 26
     targetSdk = 36
     // 本地测应用内更新时可以用 -Psk.versionCode=… -Psk.versionName=… 临时编一个"新版本"
-    versionCode = (findProperty("sk.versionCode") as String?)?.toInt() ?: 9
-    versionName = (findProperty("sk.versionName") as String?) ?: "1.1.0"
+    versionCode = (findProperty("sk.versionCode") as String?)?.toInt() ?: 10
+    versionName = (findProperty("sk.versionName") as String?) ?: "1.2.0"
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
 

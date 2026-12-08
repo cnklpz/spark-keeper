@@ -16,7 +16,8 @@ import kotlinx.coroutines.withContext
  * 演示模式用另一个数据库文件，账号编号从 1000001 开始，和真实账号的浏览器数据完全分开。
  */
 class Repo(val context: Context) {
-  val io: CoroutineDispatcher = Executors.newSingleThreadExecutor { r -> Thread(r, "spark-db").apply { isDaemon = true } }.asCoroutineDispatcher()
+  private val executor = Executors.newSingleThreadExecutor { r -> Thread(r, "spark-db").apply { isDaemon = true } }
+  val io: CoroutineDispatcher = executor.asCoroutineDispatcher()
 
   private val prefs: SharedPreferences = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
   private val _settings = MutableStateFlow(readSettings())
@@ -32,6 +33,19 @@ class Repo(val context: Context) {
   /** 当前生效的数据库（只能在 io 线程上用） */
   private fun db(): Db =
     if (_settings.value.demoMode) demoDb ?: DemoDb(context).also { demoDb = it } else realDb ?: Db(context).also { realDb = it }
+
+  /** ViewModel 释放时调用：排在已提交的读写之后关掉数据库，再停掉线程 */
+  fun close() {
+    runCatching {
+      executor.execute {
+        realDb?.close()
+        demoDb?.close()
+        realDb = null
+        demoDb = null
+      }
+    }
+    executor.shutdown()
+  }
 
   /** 只读操作 */
   suspend fun <T> read(block: (Db) -> T): T = withContext(io) { block(db()) }

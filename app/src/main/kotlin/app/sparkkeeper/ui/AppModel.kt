@@ -127,6 +127,21 @@ data class BrowserState(
   val progress: Int,
   /** 用户可以在网页上打字（会弹软键盘）；只看的时候为 false */
   val interactive: Boolean = true,
+  /** 不为 null 时显示 App 自己的手机号登录界面（背后操作网页里的登录表单）；为 null 时显示网页 */
+  val nativeLogin: NativeLogin? = null,
+)
+
+enum class LoginStep { PHONE, CODE }
+
+data class NativeLogin(
+  val step: LoginStep = LoginStep.PHONE,
+  /** 已经提交给网页的手机号 */
+  val phone: String = "",
+  /** 正在获取验证码 / 正在登录 */
+  val busy: Boolean = false,
+  val error: String? = null,
+  /** 多少秒后可以重新获取验证码 */
+  val resendIn: Int = 0,
 )
 
 enum class UpdatePhase {
@@ -200,6 +215,15 @@ interface AppModel {
   fun reloadBrowser()
   /** 网页缩放到正好和屏幕等宽 */
   fun fitBrowser()
+
+  /** App 登录界面：让抖音给这个手机号发验证码 */
+  fun loginSendCode(phone: String) {}
+
+  /** App 登录界面：用验证码登录 */
+  fun loginSubmit(code: String) {}
+
+  /** 改用网页登录 */
+  fun loginUseWeb() {}
 
   // ── 好友 ──
   fun setFriendsEnabled(friendIds: List<Long>, enabled: Boolean)

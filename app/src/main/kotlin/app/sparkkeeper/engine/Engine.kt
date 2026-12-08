@@ -16,6 +16,8 @@ import app.sparkkeeper.host.StageController
 import app.sparkkeeper.ui.BrowserPhase
 import app.sparkkeeper.ui.BrowserPurpose
 import app.sparkkeeper.ui.BrowserState
+import app.sparkkeeper.ui.LoginStep
+import app.sparkkeeper.ui.NativeLogin
 import app.sparkkeeper.ui.RunPhase
 import app.sparkkeeper.ui.RunProgress
 import app.sparkkeeper.ui.SyncProgress
@@ -96,6 +98,16 @@ class Engine(private val repo: Repo, private val scope: CoroutineScope) {
   private var job: Job? = null
   private var stopRequested = false
   private var browserSession: WebSession? = null
+  /** 「查看」页已排成手机样式时的驱动，返回键先回会话列表 */
+  private var viewDriver: ChatDriver? = null
+  /** 当前网页的驱动（App 登录界面用它操作网页里的登录表单） */
+  private var loginDriver: ChatDriver? = null
+  /** 这次打开的网页已经改用网页登录（用户选的，或遇到验证 / 表单认不出），不再显示 App 登录界面 */
+  private var nativeLoginOff = false
+  private var loginJob: Job? = null
+  private var countdownJob: Job? = null
+  /** 从 App 登录界面切回网页时置位：背后点输入框时页面可能滚走了，要重新对准登录框 */
+  private var loginRefocus = false
   private var browserUserMoved = false
   /** 当前这次网页页面的标记；重开 / 关闭后旧的那次收尾时不能把新的状态清掉 */
   private var browserToken: Any? = null
@@ -172,7 +184,7 @@ class Engine(private val repo: Repo, private val scope: CoroutineScope) {
 
   private class StopRequested : CancellationException("已停止")
 
-  private class Totals(var ok: Int = 0, var fail: Int = 0, var uncertain: Int = 0)
+  private class Totals(var ok: Int = 0, var fail: Int = 0, var uncertain: Int = 0, var accountFail: Int = 0)
 
   private suspend fun runAll(accountIds: List<Long>?, friendIds: List<Long>?) {
     stopRequested = false
@@ -199,9 +211,11 @@ class Engine(private val repo: Repo, private val scope: CoroutineScope) {
         add("成功 ${totals.ok}")
         if (totals.uncertain > 0) add("未确认 ${totals.uncertain}")
         if (totals.fail > 0) add("失败 ${totals.fail}")
+        if (totals.accountFail > 0) add("${totals.accountFail} 个账号没发成")
       }.joinToString("，")
-      val head = if (stoppedNow) "已停止" else if (totals.fail == 0 && totals.uncertain == 0) "续火花完成" else "续火花结束"
-      event("$head：$parts", if (totals.fail > 0) UiEvent.Kind.ERROR else if (stoppedNow) UiEvent.Kind.INFO else UiEvent.Kind.SUCCESS)
+      val bad = totals.fail > 0 || totals.accountFail > 0
+      val head = if (stoppedNow) "已停止" else if (!bad && totals.uncertain == 0) "续火花完成" else "续火花结束"
+      event("$head：$parts", if (bad) UiEvent.Kind.ERROR else if (stoppedNow) UiEvent.Kind.INFO else UiEvent.Kind.SUCCESS)
     }
   }
 
@@ -284,7 +298,7 @@ class Engine(private val repo: Repo, private val scope: CoroutineScope) {
           val scraped = d.scrapeFriends { n -> progress { copy(text = "正在同步好友列表（已找到 $n 个）") } }
           if (scraped.isNotEmpty()) {
             repo.write {
-              it.mergeFriends(account.id, scraped, settings.autoEnableSparkFriends)
+              it.mergeFriends(account.id, scraped, settings.autoEnableSparkFriends, complete = d.lastScrapeComplete)
               it.updateAccount(account.id, lastSyncAt = System.currentTimeMillis())
             }
             targets = repo.read { it.pendingFriends(account.id, day) }
@@ -328,22 +342,39 @@ class Engine(private val repo: Repo, private val scope: CoroutineScope) {
         when (val p = prepared) {
           is ApiSender.Prepared.LoginRequired -> throw LoginRequiredException(p.reason)
           is ApiSender.Prepared.Unavailable -> throw IllegalStateException(p.reason + "（已自动重试 ${retry.delaysMs.size} 次）")
-          is ApiSender.Prepared.Ready -> p.nickname?.let { name -> repo.write { it.updateAccount(account.id, nickname = name) } }
+          is ApiSender.Prepared.Ready -> repo.write { it.updateAccount(account.id, nickname = p.nickname, douyinUid = sender.selfUid.takeIf { uid -> uid != 0L }?.toString()) }
         }
         api = sender
       }
 
       val pool = repo.read { it.enabledMessageTexts() }
       val order = targets.shuffled()
-      for ((i, friend) in order.withIndex()) {
+      for ((i, queued) in order.withIndex()) {
         if (stopRequested) {
           stopped = true
           break
         }
-        if (driver != null) awaitForeground()
+        // 切到后台就停在这里，回到 App 再发下一条（已经发出的请求照常收回执）
+        awaitForeground()
+        // 每次派发前重读：等待间隔里用户可能取消了勾选、暂停了账号；跨过零点就按新的一天去重
+        val sendDay = Days.dayOf()
+        val friend = repo.read { it.friend(queued.id) }
+        val skip =
+          when {
+            friend == null || friend.accountId != account.id -> true
+            friendIds != null -> false
+            else -> !friend.enabled || friend.lastSentDay == sendDay || repo.read { it.account(account.id) }?.enabled != true || sentByTwin(account.id, api, friend, sendDay)
+          }
+        if (friend == null || skip) {
+          done++
+          progress { copy(done = done) }
+          continue
+        }
         progress { copy(phase = RunPhase.SENDING, friendName = friend.name, text = "正在发给 ${friend.name}") }
         val text = composeMessage(friend, pool, demo = settings.demoMode)
         val sendingText = "正在发给 ${friend.name}"
+        // 先把这位好友记成"今天已处理、结果未确认"再发：发送途中进程被杀或协程被取消，重启后也不会再自动发一遍
+        if (text != null && !friend.duplicateName) repo.write { it.markFriendResult(friend.id, ItemStatus.UNCERTAIN, sendDay, "发送过程中被中断，结果未确认") }
         val result: SendResult =
           retry.run(
             listener = { attempt, waitMs, reason, online ->
@@ -366,10 +397,7 @@ class Engine(private val repo: Repo, private val scope: CoroutineScope) {
             is SendResult.Failed -> ItemStatus.FAILED to result.reason
             is SendResult.Uncertain -> ItemStatus.UNCERTAIN to result.reason
           }
-        repo.write {
-          it.addRunItem(runId, friend.id, friend.name, text.orEmpty(), status, reason)
-          it.markFriendResult(friend.id, status, day, reason)
-        }
+        repo.write { it.recordResult(runId, friend, text.orEmpty(), status, reason, sendDay) }
         done++
         when (status) {
           ItemStatus.SENT -> totals.ok++
@@ -408,8 +436,20 @@ class Engine(private val repo: Repo, private val scope: CoroutineScope) {
     } catch (e: Exception) {
       fatal = firstLine(e)
     }
+    if (fatal != null && !stopped) totals.accountFail++
     withContext(NonCancellable) { finishRun(runId, account, fatal, stopped, done, targets.size, session, h) }
     return stopped
+  }
+
+  /** 另一个本地账号登录的是同一个抖音号、今天已经给这个会话发过：别从同一个号再发一条 */
+  private suspend fun sentByTwin(accountId: Long, api: ApiSender?, friend: Friend, day: String): Boolean {
+    val uid = api?.selfUid?.takeIf { it != 0L }?.toString() ?: return false
+    val extId = friend.extId ?: return false
+    val twin = repo.read { it.sentTodayByTwin(accountId, uid, extId, day) } ?: return false
+    // 同一个抖音号，对方确实收到过了：这边也记成今天已发，首页计数才对
+    repo.write { it.markFriendResult(friend.id, ItemStatus.SENT, day, null) }
+    android.util.Log.i("SkRun", "跳过：「$twin」登录的是同一个抖音号，今天已经发过")
+    return true
   }
 
   private suspend fun finishRun(
@@ -479,11 +519,12 @@ class Engine(private val repo: Repo, private val scope: CoroutineScope) {
       }
       val settings = repo.settings.value
       val merged = repo.write {
-        val result = it.mergeFriends(accountId, scraped, settings.autoEnableSparkFriends)
+        val result = it.mergeFriends(accountId, scraped, settings.autoEnableSparkFriends, complete = driver.lastScrapeComplete)
         it.updateAccount(accountId, lastSyncAt = System.currentTimeMillis())
         result
       }
-      event("同步完成：${merged.total} 个会话，新增 ${merged.added} 个", UiEvent.Kind.SUCCESS)
+      if (driver.lastScrapeComplete) event("同步完成：${merged.total} 个会话，新增 ${merged.added} 个", UiEvent.Kind.SUCCESS)
+      else event("会话太多，这次只读到前 ${merged.total} 个（新增 ${merged.added} 个）。后面没读到的好友保留原来的设置", UiEvent.Kind.INFO)
     } catch (e: TimeoutCancellationException) {
       event("打开私信页超时，可能是网络不好", UiEvent.Kind.ERROR)
     } catch (e: CancellationException) {
@@ -511,6 +552,18 @@ class Engine(private val repo: Repo, private val scope: CoroutineScope) {
 
   fun closeBrowser() {
     if (_browser.value == null) return
+    val view = viewDriver
+    if (view != null) {
+      // 正在看某个聊天：先回到会话列表，再按一次才关
+      scope.launch { if (!view.viewBack() && viewDriver === view) closeNow() }
+      return
+    }
+    closeNow()
+  }
+
+  private fun closeNow() {
+    if (_browser.value == null) return
+    viewDriver = null
     browserToken = null
     job?.cancel()
     _browser.value = null
@@ -532,6 +585,103 @@ class Engine(private val repo: Repo, private val scope: CoroutineScope) {
   fun fitBrowser() {
     browserUserMoved = true // 用户主动调整过，之后不再自动缩放
     host.value?.stage?.host?.fitWidth()
+  }
+
+  // ── App 自己的登录界面 ─────────────────────────────────────────────────
+  // 界面是 App 画的，背后在隐藏的网页登录表单里填手机号、点"获取验证码"、填验证码、点"登录"，全部用真实的输入法和触摸。
+  // 出现滑块等安全验证、表单认不出、或者用户自己选择时，切回网页登录，由用户在网页里完成。
+
+  private fun nativeLogin(update: NativeLogin.() -> NativeLogin) {
+    browserState { copy(nativeLogin = nativeLogin?.update()) }
+  }
+
+  /** 切回网页登录。reason 不为 null 时在提示条里说明原因 */
+  private fun fallbackToWeb(reason: String?) {
+    nativeLoginOff = true
+    loginRefocus = true
+    loginJob?.cancel()
+    countdownJob?.cancel()
+    browserState { copy(nativeLogin = null, text = reason ?: text) }
+  }
+
+  fun loginUseWeb() = fallbackToWeb(null)
+
+  fun loginSendCode(phone: String) {
+    val d = loginDriver ?: return
+    if (_browser.value?.nativeLogin?.busy != false || loginJob?.isActive == true) return
+    loginJob = scope.launch { sendLoginCode(d, phone) }
+  }
+
+  fun loginSubmit(code: String) {
+    val d = loginDriver ?: return
+    if (_browser.value?.nativeLogin?.busy != false || loginJob?.isActive == true) return
+    loginJob = scope.launch { submitLoginCode(d, code) }
+  }
+
+  private suspend fun sendLoginCode(d: ChatDriver, phone: String) {
+    nativeLogin { copy(busy = true, error = null) }
+    try {
+      if (d.loginForm() == null) return fallbackToWeb("登录表单和预期的不一样，请直接在网页里登录")
+      if (!d.fillLogin("phone", phone)) return fallbackToWeb("没能把手机号填进网页，请直接在网页里登录")
+      delay(300)
+      val form = d.loginForm() ?: return fallbackToWeb("登录表单和预期的不一样，请直接在网页里登录")
+      d.tapRect(form.send)
+      // 等结果：按钮开始倒计时 = 验证码发出了；出现错误提示 = 显示出来；弹出验证 = 主循环会切回网页
+      val until = android.os.SystemClock.elapsedRealtime() + LOGIN_WAIT_MS
+      while (android.os.SystemClock.elapsedRealtime() < until) {
+        delay(400)
+        if (_browser.value?.nativeLogin == null) return
+        val f = d.loginForm() ?: continue
+        // 先看倒计时：开始倒计时就是发出去了
+        val left = f.resendIn
+        if (left != null) {
+          nativeLogin { copy(busy = false, step = LoginStep.CODE, phone = phone, resendIn = left) }
+          startResendCountdown(left)
+          return
+        }
+        if (f.error != null) return nativeLogin { copy(busy = false, error = f.error) }
+      }
+      nativeLogin { copy(busy = false, error = "没等到抖音的回应，可以再试一次，或改用网页登录") }
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      nativeLogin { copy(busy = false, error = "出错了：${firstLine(e)}") }
+    }
+  }
+
+  private fun startResendCountdown(seconds: Int) {
+    countdownJob?.cancel()
+    countdownJob = scope.launch {
+      var left = seconds
+      while (left > 0) {
+        delay(1000)
+        left--
+        nativeLogin { copy(resendIn = left) }
+      }
+    }
+  }
+
+  private suspend fun submitLoginCode(d: ChatDriver, code: String) {
+    nativeLogin { copy(busy = true, error = null) }
+    try {
+      if (!d.fillLogin("code", code)) return fallbackToWeb("没能把验证码填进网页，请直接在网页里登录")
+      delay(300)
+      val form = d.loginForm() ?: return // 表单已经没了：多半是登录成功正在跳转，主循环会接手
+      d.tapRect(form.submit)
+      val until = android.os.SystemClock.elapsedRealtime() + LOGIN_WAIT_MS
+      while (android.os.SystemClock.elapsedRealtime() < until) {
+        delay(400)
+        val b = _browser.value ?: return
+        if (b.nativeLogin == null || b.phase == BrowserPhase.READY || b.phase == BrowserPhase.SYNCING) return
+        val f = d.loginForm() ?: continue // 登录框消失：在跳转，等主循环看到登录成功
+        if (f.error != null) return nativeLogin { copy(busy = false, error = f.error) }
+      }
+      nativeLogin { copy(busy = false, error = "没等到登录结果，可以再试一次，或改用网页登录") }
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      nativeLogin { copy(busy = false, error = "出错了：${firstLine(e)}") }
+    }
   }
 
   private fun browserState(update: BrowserState.() -> BrowserState) {
@@ -559,6 +709,8 @@ class Engine(private val repo: Repo, private val scope: CoroutineScope) {
       session.load()
       h.stage.host.fitWidth(animate = false)
       val driver = ChatDriver(session)
+      loginDriver = driver
+      nativeLoginOff = false
 
       var readyCount = 0
       // 页面加载过程中会短暂闪过登录框，连续看到几次才算真的要登录
@@ -586,12 +738,21 @@ class Engine(private val repo: Repo, private val scope: CoroutineScope) {
             readyCount = 0
             loginCount++
             if (loginCount < 3 && _browser.value?.phase == BrowserPhase.LOADING) continue
-            browserState { copy(phase = BrowserPhase.NEED_LOGIN, text = "在网页里登录这个抖音账号") }
+            browserState { copy(phase = BrowserPhase.NEED_LOGIN, text = if (nativeLogin != null) "用手机号登录这个抖音账号" else "在网页里登录这个抖音账号") }
+            // 认得出登录表单就换成 App 自己的登录界面；认不出就留在网页
+            if (!nativeLoginOff && _browser.value?.nativeLogin == null && driver.loginForm() != null) {
+              browserState { copy(nativeLogin = NativeLogin(), text = "用手机号登录这个抖音账号") }
+            }
             if (account.status == AccountStatus.ACTIVE && !markedExpired && loginCount >= 4) {
               markedExpired = true
               repo.write { it.updateAccount(accountId, status = AccountStatus.EXPIRED) }
             }
             // 登录框按手机排版后放大到屏幕宽度；框的大小变了（比如排版刚生效）就重新对准，用户自己缩放过就不动
+            if (loginRefocus) {
+              loginRefocus = false
+              lastLoginRect = null
+              browserUserMoved = false
+            }
             val rect = driver.styleLogin() ?: probe.loginRect
             if (!browserUserMoved && rect != null && (lastLoginRect == null || kotlin.math.abs(rect.width() - lastLoginRect!!.width()) > 2f)) {
               h.stage.host.focusOn(rect, animate = zoomedToLogin)
@@ -602,14 +763,33 @@ class Engine(private val repo: Repo, private val scope: CoroutineScope) {
           PageState.CHALLENGE -> {
             readyCount = 0
             loginCount = 0
+            // 验证必须用户自己在网页里做：App 登录界面让出位置
+            if (_browser.value?.nativeLogin != null) fallbackToWeb(null)
             browserState { copy(phase = BrowserPhase.NEED_VERIFY, text = "抖音要求安全验证（${probe.detail ?: "验证"}），请在网页里完成") }
           }
           PageState.READY -> {
             loginCount = 0
+            // 登录完成：查看 / 验证页面接着显示网页（登录页随后自己关掉，同步好友的进度留在 App 界面上）
+            if (purpose != BrowserPurpose.LOGIN && _browser.value?.nativeLogin != null) {
+              countdownJob?.cancel()
+              browserState { copy(nativeLogin = null) }
+            }
             readyCount++
             if (readyCount == 2) {
               if (zoomedToLogin) h.stage.host.fitWidth()
               if (onReady(account, purpose, driver)) return
+            }
+            // 「查看」：每轮都确认一次手机样式（刷新后页面里的样式没了，要重新排），排不成就保持电脑版
+            if (purpose == BrowserPurpose.VIEW && readyCount >= 2) {
+              val chat = driver.styleView()
+              if (chat != null && viewDriver == null) {
+                viewDriver = driver
+                if (!browserUserMoved) h.stage.host.fitWidth(animate = false)
+                browserState { copy(text = "点会话看聊天记录，返回键回到列表") }
+              } else if (chat == null && viewDriver != null) {
+                viewDriver = null
+                browserState { copy(text = "已登录。看完点左上角关闭") }
+              }
             }
           }
           PageState.LOADING -> {
@@ -641,6 +821,10 @@ class Engine(private val repo: Repo, private val scope: CoroutineScope) {
       withContext(NonCancellable) {
         if (browserSession === session) {
           browserSession = null
+          viewDriver = null
+          loginDriver = null
+          loginJob?.cancel()
+          countdownJob?.cancel()
           h?.stage?.host?.onUserTransform = null
         }
         closeSession(session, h)
@@ -686,7 +870,7 @@ class Engine(private val repo: Repo, private val scope: CoroutineScope) {
         val settings = repo.settings.value
         if (scraped.isNotEmpty()) {
           val merged = repo.write {
-            val result = it.mergeFriends(account.id, scraped, settings.autoEnableSparkFriends)
+            val result = it.mergeFriends(account.id, scraped, settings.autoEnableSparkFriends, complete = driver.lastScrapeComplete)
             it.updateAccount(account.id, lastSyncAt = System.currentTimeMillis())
             result
           }
@@ -701,6 +885,8 @@ class Engine(private val repo: Repo, private val scope: CoroutineScope) {
 
   companion object {
     private const val POLL_MS = 1200L
+    /** App 登录界面点"获取验证码" / "登录"后最多等多久 */
+    private const val LOGIN_WAIT_MS = 15_000L
     private const val OPEN_TIMEOUT_MS = 90_000L
 
     /** 真实抖音：网页只用来同步好友，最多等这么久 */

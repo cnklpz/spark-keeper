@@ -28,7 +28,9 @@ class ApiSender private constructor(private val api: ImApi) {
     data class Unavailable(val reason: String) : Prepared
   }
 
-  private var selfUid: Long = 0
+  /** 这个账号实际登录的抖音 uid，[prepare] 成功后才有 */
+  var selfUid: Long = 0
+    private set
   private val conversations = HashMap<Long, ImApi.Conversation>()
 
   /** 连续几次被服务端当成没登录 */
@@ -94,12 +96,13 @@ class ApiSender private constructor(private val api: ImApi) {
 
     /** 这个账号在手机上没有登录 cookie 时返回 null。transport 为 null 时用 [HttpTransport] 直连 */
     suspend fun create(context: Context, accountId: Long, transport: ImApi.Transport?): ApiSender? {
-      val cookie = withContext(Dispatchers.Main) {
-        runCatching { WebProfiles.cookieManager(accountId).getCookie("https://www.douyin.com") }.getOrNull()
+      val cookieFor: suspend (String) -> String? = { url ->
+        withContext(Dispatchers.Main) { runCatching { WebProfiles.cookieManager(accountId).getCookie(url) }.getOrNull() }
       }
+      val cookie = cookieFor("https://www.douyin.com")
       if (cookie.isNullOrBlank() || !cookie.contains("sessionid")) return null
       val ua = WebSession.desktopUserAgent(WebSession.chromeMajor(runCatching { WebSettings.getDefaultUserAgent(context) }.getOrDefault("")))
-      return ApiSender(ImApi(DebugFaults.wrap(context, transport ?: HttpTransport(cookie, ua)), ua))
+      return ApiSender(ImApi(DebugFaults.wrap(context, transport ?: HttpTransport(cookieFor, ua)), ua))
     }
   }
 }

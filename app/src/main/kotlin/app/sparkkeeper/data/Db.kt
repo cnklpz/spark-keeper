@@ -27,7 +27,8 @@ open class Db(context: Context, name: String? = "spark.db") : SQLiteOpenHelper(c
         enabled       INTEGER NOT NULL DEFAULT 1,
         last_login_at INTEGER,
         last_sync_at  INTEGER,
-        created_at    INTEGER NOT NULL
+        created_at    INTEGER NOT NULL,
+        douyin_uid    TEXT
       )
       """
     )
@@ -99,10 +100,28 @@ open class Db(context: Context, name: String? = "spark.db") : SQLiteOpenHelper(c
     )
     db.execSQL("CREATE INDEX run_items_run ON run_items (run_id)")
     db.execSQL("CREATE INDEX friends_account ON friends (account_id)")
+    createSentDays(db)
     val now = System.currentTimeMillis()
     for (text in DEFAULT_MESSAGES) {
       db.insert("messages", null, ContentValues().apply { put("text", text); put("created_at", now) })
     }
+  }
+
+  /**
+   * 每个会话最近一次"已处理"（发出或未确认）的日期，按会话键存，和好友行分开：
+   * 好友被移除后又同步回来，新行从这里接上当天的防重记录。删账号时随账号一起删。
+   */
+  private fun createSentDays(db: SQLiteDatabase) {
+    db.execSQL(
+      """
+      CREATE TABLE IF NOT EXISTS sent_days (
+        account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        key        TEXT NOT NULL,
+        day        TEXT NOT NULL,
+        PRIMARY KEY (account_id, key)
+      )
+      """
+    )
   }
 
   override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -120,6 +139,13 @@ open class Db(context: Context, name: String? = "spark.db") : SQLiteOpenHelper(c
           if (!c.moveToFirst()) db.insert("messages", null, ContentValues().apply { put("text", text); put("created_at", now) })
         }
       }
+    }
+    if (oldVersion < 4) {
+      // 1.2.0：记下账号实际登录的抖音 uid，两个本地账号登录同一个抖音号时按 uid 去重；按会话键另存发送日期
+      val hasUid = db.rawQuery("PRAGMA table_info(accounts)", null).use { c -> generateSequence { if (c.moveToNext()) c.getString(1) else null }.any { it == "douyin_uid" } }
+      if (!hasUid) db.execSQL("ALTER TABLE accounts ADD COLUMN douyin_uid TEXT")
+      createSentDays(db)
+      db.execSQL("INSERT OR REPLACE INTO sent_days (account_id, key, day) SELECT account_id, key, last_sent_day FROM friends WHERE last_sent_day IS NOT NULL")
     }
   }
 
@@ -168,6 +194,7 @@ open class Db(context: Context, name: String? = "spark.db") : SQLiteOpenHelper(c
       lastLoginAt = c.longOrNull("last_login_at"),
       lastSyncAt = c.longOrNull("last_sync_at"),
       createdAt = c.long("created_at"),
+      douyinUid = c.str("douyin_uid"),
     )
 
   fun accounts(): List<Account> = query("SELECT * FROM accounts ORDER BY id", map = ::toAccount)
@@ -206,8 +233,10 @@ open class Db(context: Context, name: String? = "spark.db") : SQLiteOpenHelper(c
     enabled: Boolean? = null,
     lastLoginAt: Long? = null,
     lastSyncAt: Long? = null,
+    douyinUid: String? = null,
   ) {
     val values = ContentValues()
+    douyinUid?.let { values.put("douyin_uid", it) }
     name?.let { values.put("name", it) }
     nickname?.let { values.put("nickname", it) }
     status?.let { values.put("status", it.name) }
@@ -251,6 +280,16 @@ open class Db(context: Context, name: String? = "spark.db") : SQLiteOpenHelper(c
       map = ::toFriend,
     )
 
+  /** 同一个抖音号登录的另一个本地账号今天是不是已经给这个会话发过（含未确认） */
+  fun sentTodayByTwin(accountId: Long, douyinUid: String, extId: String, day: String): String? =
+    query(
+      "SELECT a.name FROM friends f JOIN accounts a ON a.id = f.account_id WHERE a.douyin_uid = ? AND a.id != ? AND f.ext_id = ? AND f.last_sent_day = ? LIMIT 1",
+      douyinUid,
+      accountId,
+      extId,
+      day,
+    ) { it.getString(0) }.firstOrNull()
+
   fun friend(id: Long): Friend? = query("SELECT * FROM friends WHERE id = ?", id, map = ::toFriend).firstOrNull()
 
   /** 已托管、今天还没发的好友 */
@@ -287,16 +326,24 @@ open class Db(context: Context, name: String? = "spark.db") : SQLiteOpenHelper(c
 
   data class MergeResult(val added: Int, val total: Int)
 
-  /** 把一次同步抓到的会话列表合并进库：新好友插入，已有的更新火花信息，没抓到的标记 missing。 */
-  fun mergeFriends(accountId: Long, scraped: List<ScrapedFriend>, autoEnableSpark: Boolean): MergeResult {
+  /**
+   * 把一次同步抓到的会话列表合并进库：新好友插入，已有的更新火花信息，没抓到的标记 missing。
+   * [complete] 为 false（列表没滚到底）时不标 missing：没读到不等于不在了。
+   */
+  fun mergeFriends(accountId: Long, scraped: List<ScrapedFriend>, autoEnableSpark: Boolean, complete: Boolean = true): MergeResult {
     var added = 0
+    // 这批里带会话 ID、又同名的：分不清旧的"按昵称存"记录该归谁
+    val idNameCount = scraped.filter { it.extId != null }.groupingBy { it.name }.eachCount()
     tx {
-      execSQL("UPDATE friends SET missing = 1 WHERE account_id = ?", arrayOf<Any>(accountId))
+      if (complete) execSQL("UPDATE friends SET missing = 1 WHERE account_id = ?", arrayOf<Any>(accountId))
       for (f in scraped) {
         var key = f.extId ?: "name:${f.name}"
         var extId = f.extId
-        // 之前只按昵称存下来的记录，这次抓到了会话 ID 就升级成按 ID 绑定
-        var existing = findFriend(this, accountId, "key = ?", key) ?: if (f.extId != null) findFriend(this, accountId, "key = ?", "name:${f.name}") else null
+        // 之前只按昵称存下来的记录，这次抓到了会话 ID 就升级成按 ID 绑定。
+        // 同名的有好几个时不升级：旧记录的勾选和专属文案不能随扫描顺序落到某一个人头上，旧记录标成重名、暂停发送
+        val nameOnly = if (f.extId != null) findFriend(this, accountId, "key = ?", "name:${f.name}") else null
+        if (nameOnly != null && (idNameCount[f.name] ?: 0) > 1) execSQL("UPDATE friends SET dup_name = 1 WHERE id = ?", arrayOf<Any>(nameOnly.first))
+        var existing = findFriend(this, accountId, "key = ?", key) ?: nameOnly?.takeIf { (idNameCount[f.name] ?: 0) <= 1 }
         if (existing == null && f.extId == null) {
           // 反过来：以前按会话 ID 存的好友，这次页面读不到 ID 了（抖音改版时会这样）。
           // 按昵称认回原来那条并保留它的 ID，否则会多出一条重复的好友，同一个人一天被发两次。
@@ -324,7 +371,8 @@ open class Db(context: Context, name: String? = "spark.db") : SQLiteOpenHelper(c
           ContentValues().apply {
             put("key", key)
             if (extId == null) putNull("ext_id") else put("ext_id", extId)
-            put("is_group", if (f.isGroup) 1 else 0)
+            // 读不到会话对象（没有 ID）时也就不知道是不是群，保留库里原来的类型
+            if (f.extId != null || existing == null) put("is_group", if (f.isGroup) 1 else 0)
             put("dup_name", if (f.duplicateName) 1 else 0)
             put("name", f.name)
             if (f.streakDays == null) putNull("streak_days") else put("streak_days", f.streakDays)
@@ -341,6 +389,10 @@ open class Db(context: Context, name: String? = "spark.db") : SQLiteOpenHelper(c
         } else {
           values.put("account_id", accountId)
           values.put("enabled", if (autoEnableSpark && !f.isGroup && (f.sparkState == SparkState.LIT || f.sparkState == SparkState.FADING)) 1 else 0)
+          // 以前移除过、又同步回来的会话：接上它最近一次的发送日期，当天不会再发一遍
+          rawQuery("SELECT day FROM sent_days WHERE account_id = ? AND key = ?", arrayOf(accountId.toString(), key)).use { c ->
+            if (c.moveToFirst()) values.put("last_sent_day", c.getString(0))
+          }
           insertOrThrow("friends", null, values)
           added++
         }
@@ -377,16 +429,40 @@ open class Db(context: Context, name: String? = "spark.db") : SQLiteOpenHelper(c
 
   private fun findFriend(db: SQLiteDatabase, accountId: Long, where: String, arg: String) = findFriends(db, accountId, where, arg).firstOrNull()
 
-  fun markFriendResult(id: Long, status: ItemStatus, day: String, error: String?) {
+  /**
+   * 记下给这个好友发送的结果。未确认也记成当天已处理，避免重复发送。
+   * [restoreSentDay] 为 true 时（发送前先记过"未确认"），失败要把 last_sent_day 改回发送前的 [previousSentDay]。
+   */
+  fun markFriendResult(id: Long, status: ItemStatus, day: String, error: String?, previousSentDay: String? = null, restoreSentDay: Boolean = false) {
     val values =
       ContentValues().apply {
         put("last_status", status.name)
         if (error == null) putNull("last_error") else put("last_error", error)
         put("last_attempt_day", day)
-        // 未确认也记成当天已处理，避免重复发送
-        if (status != ItemStatus.FAILED) put("last_sent_day", day)
+        when {
+          status != ItemStatus.FAILED -> put("last_sent_day", day)
+          restoreSentDay -> if (previousSentDay == null) putNull("last_sent_day") else put("last_sent_day", previousSentDay)
+        }
       }
-    writableDatabase.update("friends", values, "id = ?", arrayOf(id.toString()))
+    tx {
+      update("friends", values, "id = ?", arrayOf(id.toString()))
+      when {
+        status != ItemStatus.FAILED ->
+          execSQL("INSERT OR REPLACE INTO sent_days (account_id, key, day) SELECT account_id, key, ? FROM friends WHERE id = ?", arrayOf<Any>(day, id))
+        restoreSentDay && previousSentDay != null ->
+          execSQL("INSERT OR REPLACE INTO sent_days (account_id, key, day) SELECT account_id, key, ? FROM friends WHERE id = ?", arrayOf<Any>(previousSentDay, id))
+        restoreSentDay ->
+          execSQL("DELETE FROM sent_days WHERE (account_id, key) IN (SELECT account_id, key FROM friends WHERE id = ?)", arrayOf<Any>(id))
+      }
+    }
+  }
+
+  /** 一条发送结果：明细、整轮计数和好友的当天状态放在同一个事务里写。[friend] 是发送前读到的那份。 */
+  fun recordResult(runId: Long, friend: Friend, message: String, status: ItemStatus, error: String?, day: String) {
+    tx {
+      addRunItem(runId, friend.id, friend.name, message, status, error)
+      markFriendResult(friend.id, status, day, error, previousSentDay = friend.lastSentDay, restoreSentDay = true)
+    }
   }
 
   // ── 文案 ──────────────────────────────────────────────────────────────
@@ -531,7 +607,7 @@ open class Db(context: Context, name: String? = "spark.db") : SQLiteOpenHelper(c
   fun messageCount(): Long = scalar("SELECT COUNT(*) FROM messages")
 
   companion object {
-    const val DB_VERSION = 3
+    const val DB_VERSION = 4
     /** 1.0.7 新增的文案，升级时补进老用户的文案库 */
     val ADDED_IN_V3 = listOf("{greeting}，{hitokoto}", "第 {days} 天的火花｜{hitokoto}", "{now:M月d日} {weekday}，{hitokoto}")
     val DEFAULT_MESSAGES = listOf("🔥", "续火花~", "今日份火花 {date}", "{greeting} ☀️", "打卡 🔥 第 {days} 天") + ADDED_IN_V3

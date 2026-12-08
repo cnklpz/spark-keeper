@@ -176,6 +176,9 @@ class DbTest {
       mergeFriends(a, listOf(row("老朋友", "conv:0:1:1:2")), true)
       writableDatabase.execSQL("ALTER TABLE friends DROP COLUMN group_short_id")
       writableDatabase.execSQL("ALTER TABLE friends DROP COLUMN group_ticket")
+      writableDatabase.execSQL("ALTER TABLE accounts DROP COLUMN douyin_uid")
+      writableDatabase.execSQL("DROP TABLE sent_days")
+      writableDatabase.execSQL("UPDATE friends SET last_sent_day = '2026-12-01'")
       // 1.0.6 的默认文案，外加一条用户自己写的
       writableDatabase.execSQL("DELETE FROM messages")
       for (t in listOf("🔥", "续火花~", "今日份火花 {date}", "早上好 ☀️", "打卡 🔥 第 {days} 天", "我自己写的")) {
@@ -198,6 +201,11 @@ class DbTest {
       assertTrue("补上一言文案", texts.containsAll(Db.ADDED_IN_V3))
       assertTrue("用户自己的不动", "我自己写的" in texts)
       assertEquals("不重复插入", texts.size, texts.toSet().size)
+      // 1.2.0：已有的发送日期搬进 sent_days，删掉再同步回来还认得
+      upgraded.updateAccount(a.id, douyinUid = "42")
+      upgraded.deleteFriend(f.id)
+      upgraded.mergeFriends(a.id, listOf(row("老朋友", "conv:0:1:1:2")), true)
+      assertEquals("2026-12-01", upgraded.friends(a.id).first { it.extId == "conv:0:1:1:2" }.lastSentDay)
     } finally {
       upgraded.close()
       ctx.deleteDatabase(name)
@@ -216,5 +224,75 @@ class DbTest {
     db.addRunItem(run, f.id, f.name, "三", ItemStatus.SENT, null)
     db.addRunItem(run, f.id, f.name, "四", ItemStatus.SENT, null)
     assertEquals(listOf("四", "三", "二"), db.recentMessagesTo(f.id))
+  }
+
+  @Test
+  fun 同步_同名的几个都带ID_旧的按昵称记录不被其中一个接管() {
+    val a = db.createAccount("a")
+    db.mergeFriends(a, listOf(row("小林", null)), true)
+    val old = db.friends(a).single()
+    db.setFriendMessage(old.id, "专属")
+    db.mergeFriends(a, listOf(row("小林", "conv:1"), row("小林", "conv:2")), true)
+    val list = db.friends(a)
+    assertEquals(3, list.size)
+    assertTrue("旧记录标成重名、暂停发送", list.first { it.id == old.id }.duplicateName)
+    assertTrue("专属文案不会落到新会话上", list.filter { it.extId != null }.all { it.customMessage == null })
+  }
+
+  @Test
+  fun 同步_读不到会话对象时不把群改成单聊() {
+    val a = db.createAccount("a")
+    db.mergeFriends(a, listOf(row("群", "conv:9", group = true)), true)
+    db.mergeFriends(a, listOf(row("群", null)), true)
+    assertTrue(db.friends(a).single().isGroup)
+  }
+
+  @Test
+  fun 同步_没滚到底时不标missing() {
+    val a = db.createAccount("a")
+    db.mergeFriends(a, listOf(row("小明", "conv:1"), row("小红", "conv:2")), true)
+    db.mergeFriends(a, listOf(row("小明", "conv:1")), true, complete = false)
+    assertFalse(db.friends(a).first { it.extId == "conv:2" }.missing)
+  }
+
+  @Test
+  fun 移除后重新同步_当天的发送记录还在() {
+    val a = db.createAccount("a")
+    db.mergeFriends(a, listOf(row("小明", "conv:1")), true)
+    val f = db.friends(a).single()
+    db.markFriendResult(f.id, ItemStatus.SENT, day, null)
+    db.deleteFriend(f.id)
+    db.mergeFriends(a, listOf(row("小明", "conv:1")), true)
+    assertEquals(day, db.friends(a).single().lastSentDay)
+    assertTrue(db.pendingFriends(a, day).isEmpty())
+  }
+
+  @Test
+  fun 发送前先记未确认_失败后改回原来的日期() {
+    val a = db.createAccount("a")
+    db.mergeFriends(a, listOf(row("小明", "conv:1")), true)
+    val before = db.friends(a).single()
+    db.markFriendResult(before.id, ItemStatus.UNCERTAIN, day, "发送过程中被中断，结果未确认")
+    assertTrue("发送途中被杀，重启后不会再自动发", db.pendingFriends(a, day).isEmpty())
+    val run = db.createRun(a, day, 1)
+    db.recordResult(run, before, "🔥", ItemStatus.FAILED, "没发出", day)
+    val after = db.friends(a).single()
+    assertEquals(null, after.lastSentDay)
+    assertEquals(ItemStatus.FAILED, after.lastStatus)
+    assertEquals(1, db.pendingFriends(a, day).size)
+    assertEquals(1, db.run(run)!!.fail)
+  }
+
+  @Test
+  fun 两个本地账号登录同一个抖音号_按uid认出已经发过() {
+    val a = db.createAccount("a")
+    val b = db.createAccount("b")
+    db.updateAccount(a, douyinUid = "42")
+    db.updateAccount(b, douyinUid = "42")
+    db.mergeFriends(a, listOf(row("小明", "conv:1")), true)
+    db.mergeFriends(b, listOf(row("小明", "conv:1")), true)
+    db.markFriendResult(db.friends(a).single().id, ItemStatus.SENT, day, null)
+    assertEquals("a", db.sentTodayByTwin(b, "42", "conv:1", day))
+    assertEquals(null, db.sentTodayByTwin(b, "43", "conv:1", day))
   }
 }

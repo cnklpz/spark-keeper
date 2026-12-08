@@ -246,6 +246,30 @@ class ImApiTest {
   }
 
   @Test
+  fun 建会话_400只是这个会话的问题_不当成登录失效() = runBlocking<Unit> {
+    replies["v2/conversation/create"] = 400 to "bad".toByteArray()
+    try {
+      api().createConversation(11, 22)
+      fail()
+    } catch (e: ImApi.NotSentException) {
+      assertTrue(!e.loginLikely)
+    }
+  }
+
+  @Test
+  fun 发送回执没有消息ID_记为未确认() = runBlocking<Unit> {
+    replies["v2/conversation/create"] = 200 to createOk()
+    replies["v1/message/send"] = 200 to sendReply(id = 0)
+    val api = api()
+    val conv = api.createConversation(11, 22)
+    try {
+      api.sendText(conv, "🔥")
+      fail()
+    } catch (_: ImApi.UnknownResultException) {
+    }
+  }
+
+  @Test
   fun 域名解析失败_算没发出_可以重试_原因是中文() = runBlocking<Unit> {
     val dead = ImApi(HttpTransport("sessionid=1", "UA"), "UA", "http://imapi.sparkkeeper.invalid/")
     try {
