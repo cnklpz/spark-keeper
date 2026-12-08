@@ -1,0 +1,212 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8" />
+<title>私信（演示页面）</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body { margin: 0; display: flex; font: 14px/1.4 system-ui, sans-serif; color: #161823; background: #fff; }
+  .side { width: 340px; display: flex; flex-direction: column; border-right: 1px solid #e3e3e4; }
+  .side input { margin: 14px; height: 36px; padding: 0 12px; border: 0; border-radius: 8px; background: #f2f2f4; font: inherit; outline: none; }
+  .conversationConversationListwrapper { flex: 1; overflow-y: auto; position: relative; }
+  .spacer { position: relative; }
+  [data-e2e='conversation-item'] { position: absolute; left: 0; right: 0; height: 67px; padding: 8px 14px; display: flex; gap: 10px; align-items: center; cursor: pointer; }
+  .conversationConversationItemcurConversation { background: #f2f2f4; }
+  .face { width: 44px; height: 44px; border-radius: 50%; background: #e3e3e4; display: grid; place-items: center; font-weight: 600; color: #555; flex: none; }
+  .conversationConversationItemtitle { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 15px; }
+  .commonStreaknormalText { font-size: 12px; color: #555; border: 1px solid #ccc; border-radius: 10px; padding: 1px 7px; }
+  .right { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+  .RightPanelHeader { height: 56px; padding: 16px 20px; border-bottom: 1px solid #e3e3e4; font-size: 16px; font-weight: 600; }
+  .list { flex: 1; overflow: auto; padding: 16px 20px; display: flex; flex-direction: column; gap: 10px; }
+  .messageMessageBoxmessageBox { display: flex; justify-content: flex-end; align-items: center; gap: 6px; }
+  .MessageBoxContentisFromMe [data-e2e='msg-item-content'] { background: #161823; color: #fff; border-radius: 14px; padding: 8px 12px; max-width: 420px; white-space: pre-wrap; }
+  .sendFailed { width: 18px; height: 18px; border-radius: 50%; border: 1px solid #161823; display: grid; place-items: center; font-size: 12px; }
+  [data-e2e='msg-input'] { border-top: 1px solid #e3e3e4; }
+  [contenteditable] { min-height: 88px; padding: 14px 20px; outline: none; font-size: 15px; }
+  .empty { flex: 1; display: grid; place-items: center; color: #999; }
+  .overlay { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.45); display: grid; place-items: center; z-index: 10; }
+  .panel { width: 420px; background: #fff; border-radius: 16px; padding: 28px; text-align: center; }
+  .panel h2 { margin: 0 0 6px; font-size: 20px; }
+  .panel p { margin: 0 0 18px; color: #777; }
+  .panel input { width: 100%; height: 46px; border: 1px solid #ddd; border-radius: 10px; padding: 0 14px; font: inherit; font-size: 16px; margin-bottom: 12px; outline: none; }
+  .panel button { width: 100%; height: 46px; border: 0; border-radius: 10px; background: #161823; color: #fff; font: inherit; font-size: 16px; }
+  .note { position: fixed; right: 12px; bottom: 8px; font-size: 12px; color: #aaa; }
+  [hidden] { display: none !important; }
+</style>
+
+<div class="side">
+  <input placeholder="搜索" />
+  <div class="conversationConversationListwrapper"><div class="spacer"></div></div>
+</div>
+<div class="right">
+  <div class="RightPanelHeader"></div>
+  <div class="empty">选择一个会话</div>
+  <div class="list" hidden></div>
+  <div data-e2e="msg-input" hidden><div contenteditable="true"></div></div>
+</div>
+
+<div class="overlay" id="login" hidden>
+  <div class="panel" id="douyin_login_comp_flat_panel">
+    <h2>验证码登录</h2>
+    <p>演示页面：随便输入，点登录即可</p>
+    <input id="phone" inputmode="numeric" placeholder="手机号" />
+    <button id="doLogin">登录</button>
+  </div>
+</div>
+<div class="overlay" id="captcha_container" hidden>
+  <div class="panel">
+    <h2>请完成下方验证</h2>
+    <p>演示页面：点按钮视为验证通过</p>
+    <button id="passCaptcha">完成验证</button>
+  </div>
+</div>
+<div class="note">演示页面 · 不会发出任何消息</div>
+
+<script>
+  // 模拟抖音网页版私信页的结构：虚拟滚动的会话列表（一次只渲染十来行）、按下鼠标即切换会话、回车发送。
+  // window.__mode 决定发送后的表现：ok / fail / swallow / silent
+  // 查询参数：n 会话数；names=demo 用像样的昵称；login=0 先显示登录框；dup=1 两个重名；noids=1 读不到会话 ID；
+  //           history=1 打开会话时已有一条旧消息，history=late 另外再晚到几条更早的；
+  //           emoji=img 气泡里的表情渲染成图片；noeditor=1 打开会话后没有输入框；challengeAfter=N 发出 N 条后弹出验证；
+  //           rowlayout=real 标题区里同时放昵称、火花角标和时间（真实页面的结构）；needfocus=1 页面没有焦点时回车不发送；
+  //           vpfight=1 页面自己维护 viewport，被改了就改回去
+  const params = new URLSearchParams(location.search);
+  const N = Number(params.get('n') ?? 60);
+  const dup = params.get('dup') === '1';
+  const noIds = params.get('noids') === '1';
+  const history = params.get('history');
+  const emojiAsImage = params.get('emoji') === 'img';
+  const noEditor = params.get('noeditor') === '1';
+  const challengeAfter = Number(params.get('challengeAfter') ?? 0);
+  const realRow = params.get('rowlayout') === 'real';
+  const needFocus = params.get('needfocus') === '1';
+  // vpfight=1：页面自己维护 viewport（device-width），被别人改了就改回去，还会不停插入新的 viewport。
+  // window.__vpRuns 记录它的检查回调跑了多少次，用来确认没有陷入互相改的死循环
+  if (params.get('vpfight') === '1') {
+    const D = 'width=device-width, initial-scale=1';
+    window.__vpRuns = 0;
+    let own = document.querySelector('meta[name=viewport]');
+    if (!own) { own = document.createElement('meta'); own.name = 'viewport'; document.head.append(own); }
+    own.setAttribute('content', D);
+    new MutationObserver(() => {
+      window.__vpRuns++;
+      document.querySelectorAll('meta[name=viewport]').forEach((m) => { if (m.getAttribute('content') !== D) m.setAttribute('content', D); });
+    }).observe(document.head, { attributes: true, childList: true, subtree: true });
+    let added = 0;
+    const timer = setInterval(() => {
+      const m = document.createElement('meta'); m.name = 'viewport'; m.content = D; document.head.append(m);
+      if (++added >= 6) clearInterval(timer);
+    }, 300);
+  }
+  const times = ['7分钟前', '昨天 23:23', '2/3 00:12', '12:05'];
+  const tails = ['', '6 天后消失', '重燃中 2/3'];
+  const demoNames = ['小满', '阿杰', '一只鹿', '周周', '夏天的风', 'Momo', '橙子汽水', '大刘', '林深时见鹿', '老张', '柚子', '南风知我意', '豆包', 'Kiki', '陈皮', '阿宁'];
+  window.__mode = 'ok';
+  window.__sent = [];
+  const convs = Array.from({ length: N }, (_, i) => ({
+    id: i === 57 ? '7300000000057' : `0:1:100:${2000 + i}`,
+    type: i === 57 ? 2 : 1,
+    name: dup && (i === 3 || i === 40) ? '重名的人' : params.get('names') === 'demo' ? (demoNames[i] ?? `好友${i + 1}`) : `好友${String(i).padStart(2, '0')}`,
+    streak: i % 3 === 0 ? i * 7 + 3 : null,
+  }));
+  const $ = (s) => document.querySelector(s);
+  const wrapper = $('.conversationConversationListwrapper');
+  const spacer = $('.spacer');
+  const header = $('.RightPanelHeader');
+  const list = $('.list');
+  const inputBox = $('[data-e2e="msg-input"]');
+  const editor = inputBox.querySelector('[contenteditable]');
+  spacer.style.height = N * 67 + 'px';
+  let current = -1;
+
+  function bubble(text) {
+    const box = document.createElement('div');
+    box.className = 'messageMessageBoxmessageBox';
+    box.innerHTML = '<div class="MessageBoxContentcolumnBox MessageBoxContentisFromMe"><div data-e2e="msg-item-content"></div></div>';
+    const content = box.querySelector('[data-e2e="msg-item-content"]');
+    if (emojiAsImage) {
+      for (const part of text.split(/(\p{Extended_Pictographic}️?)/u)) {
+        if (/\p{Extended_Pictographic}/u.test(part)) content.append(Object.assign(document.createElement('img'), { alt: '', width: 20, height: 20 }));
+        else if (part) content.append(part);
+      }
+    } else content.textContent = text;
+    return box;
+  }
+
+  function render() {
+    const first = Math.max(0, Math.floor(wrapper.scrollTop / 67) - 1);
+    const last = Math.min(N - 1, first + Math.ceil(wrapper.clientHeight / 67) + 2);
+    spacer.replaceChildren();
+    for (let i = first; i <= last; i++) {
+      const c = convs[i];
+      const row = document.createElement('div');
+      row.dataset.e2e = 'conversation-item';
+      row.dataset.index = i;
+      row.style.top = i * 67 + 'px';
+      if (i === current) row.classList.add('conversationConversationItemcurConversation');
+      if (realRow) {
+        // 真实页面：昵称是标题容器里的一个文本节点，后面紧跟火花角标（天数或"N 天后消失"/"重燃中"）和时间
+        const tail = tails[i % 3];
+        row.innerHTML = `<div class="face"></div><div class="conversationConversationItemtitleWrap"><span class="name"></span>${c.streak ? `<span class="commonStreaknormalText">${c.streak}</span>` : ''}${tail ? `<span class="tip">${tail}</span>` : ''}<span class="conversationConversationItemtime">${times[i % 4]}</span></div>`;
+        row.querySelector('.name').textContent = c.name;
+      } else {
+        row.innerHTML = `<div class="face"></div><div class="conversationConversationItemtitle"></div>${c.streak ? `<span class="commonStreaknormalText">${c.streak}</span>` : ''}`;
+        row.querySelector('.conversationConversationItemtitle').textContent = c.name;
+      }
+      row.querySelector('.face').textContent = [...c.name][0];
+      if (!noIds) row['__reactProps$mock'] = { conversation: c.type === 2 ? { id: c.id, type: 2, shortId: c.id, ticket: 'demo-ticket-' + c.id } : { id: c.id, type: c.type } };
+      row.addEventListener('mousedown', () => {
+        current = i;
+        header.textContent = c.name;
+        list.replaceChildren();
+        if (history) list.append(bubble('hi'));
+        // 更早的历史消息晚一点才加载出来，插在最上面
+        if (history === 'late') setTimeout(() => list.prepend(bubble('hi'), bubble('hi'), bubble('hi')), 2500);
+        $('.empty').hidden = true;
+        list.hidden = false;
+        inputBox.hidden = noEditor;
+        render();
+      });
+      spacer.append(row);
+    }
+  }
+  wrapper.addEventListener('scroll', render);
+  window.addEventListener('resize', render);
+
+  editor.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' || e.shiftKey) return;
+    e.preventDefault();
+    if (needFocus && !document.hasFocus()) return;
+    const text = editor.innerText;
+    if (window.__mode === 'swallow') return;
+    editor.textContent = '';
+    if (window.__mode === 'silent') return;
+    window.__sent.push({ to: convs[current].name, id: convs[current].id, text });
+    const box = bubble(text);
+    if (window.__mode === 'fail') box.insertAdjacentHTML('beforeend', '<span class="sendFailed" title="重试">!</span>');
+    list.append(box);
+    list.scrollTop = list.scrollHeight;
+    if (challengeAfter && window.__sent.length === challengeAfter) $('#captcha_container').hidden = false;
+  });
+
+  const loggedIn = () => /(?:^|;\s*)sessionid=/.test(document.cookie);
+  function start() {
+    $('#login').hidden = true;
+    render();
+  }
+  $('#doLogin').addEventListener('click', () => {
+    document.cookie = 'sessionid=demo; path=/; max-age=31536000';
+    start();
+  });
+  $('#passCaptcha').addEventListener('click', () => ($('#captcha_container').hidden = true));
+  window.__challenge = (on) => ($('#captcha_container').hidden = !on);
+  if (params.get('login') === '0' && !loggedIn()) {
+    $('#login').hidden = false;
+    $('.side input').hidden = true; // 没登录时页面上不该有"已就绪"的标志
+  } else {
+    if (!loggedIn()) document.cookie = 'sessionid=demo; path=/; max-age=31536000';
+    start();
+  }
+  $('#doLogin').addEventListener('click', () => ($('.side input').hidden = false));
+</script>
+</html>
