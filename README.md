@@ -6,6 +6,18 @@
 
 > 这是个人项目，用的是抖音网页版未公开的接口，不是抖音官方工具。抖音改版后可能失效。请只给自己的好友发消息，发送频率保持在正常聊天的水平。
 
+## 截图
+
+截图在演示模式下拍摄，好友和消息都是虚构的。
+
+| 一键续火花 | 好友 | 文案模板 |
+|---|---|---|
+| <img src="docs/screenshots/home.png" width="240" alt="首页：正在续火花，显示进度和结果"> | <img src="docs/screenshots/friends.png" width="240" alt="好友列表：火花天数、今天是否已发、勾选"> | <img src="docs/screenshots/template.png" width="240" alt="文案编辑：变量按钮和实时预览"> |
+
+| 发送记录 | 登录（手机版式） | 应用内更新 |
+|---|---|---|
+| <img src="docs/screenshots/history.png" width="240" alt="发送记录：每个好友发了什么、结果"> | <img src="docs/screenshots/login.png" width="240" alt="抖音登录页：只保留手机号验证码和密码登录"> | <img src="docs/screenshots/update.png" width="240" alt="更新提示：版本、说明、下载并安装"> |
+
 ## 功能
 
 - **一键续火花**：给勾选的好友依次发一条私信，首页实时显示进度和结果。
