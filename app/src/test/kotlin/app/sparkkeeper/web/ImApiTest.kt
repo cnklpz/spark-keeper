@@ -197,7 +197,7 @@ class ImApiTest {
       api().createConversation(11, 22)
       fail()
     } catch (e: ImApi.NotSentException) {
-      assertTrue(e.message!!, e.message!!.contains("status_code=2154") && e.message!!.contains("请求太频繁"))
+      assertTrue(e.message!!, e.message!!.contains("2154") && e.message!!.contains("请求太频繁"))
     }
   }
 

@@ -124,4 +124,17 @@ class ApiSenderTest {
     val r = s.send(friend(null), "hi") as SendResult.Failed
     assertFalse(r.retryable)
   }
+
+  @Test
+  fun 发送回了JSON_记为未确认_并能查出登录被踢() = runBlocking {
+    val odd = { ImApi.Raw(200, "application/x-protobuf", """{"code":-1,"msg":""}""".toByteArray()) }
+    val self = { ImApi.Raw(200, "application/json", """{"status_code":8,"status_msg":"user not login"}""".toByteArray()) }
+    val s = ApiSender.forTest(ImApi(transport(mapOf("create" to createOk, "send" to odd, "self" to self)), "UA", "https://x/", "https://x/self"), 11)
+    val r = s.send(friend("conv:0:1:11:22"), "hi")
+    assertTrue(r.toString(), r is SendResult.Uncertain && r.reason.contains("""{"code":-1,"msg":""}"""))
+    assertEquals(1, s.oddRepliesInARow)
+    assertEquals(false, s.stillLoggedIn())
+    s.send(friend("conv:0:1:11:22"), "hi")
+    assertEquals(2, s.oddRepliesInARow)
+  }
 }

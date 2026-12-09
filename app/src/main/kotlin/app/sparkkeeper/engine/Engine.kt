@@ -410,6 +410,11 @@ class Engine(private val repo: Repo, private val scope: CoroutineScope) {
         }
         // 连续两次被接口以登录问题拒绝：登录多半失效了，别再一个个试
         if (api != null && api.loginRejectedInARow >= 2) throw LoginRequiredException("抖音登录已失效，请重新登录")
+        // 发送接口回了看不懂的东西（网关拦截）：先确认登录是不是被抖音踢了；没踢但连续两次也停下，继续硬发只会加重风控
+        if (api != null && api.oddRepliesInARow > 0) {
+          if (api.stillLoggedIn() == false) throw LoginRequiredException("发送时抖音把这个账号的网页登录退出了，请重新登录")
+          if (api.oddRepliesInARow >= 2) throw OddReplyException("抖音连续两次拦下了发送请求，已停止这个账号，避免触发风控。过一段时间再试，或在网页里手动发一条")
+        }
         if (i < order.lastIndex && !stopRequested) {
           val wait = Random.nextLong(settings.sendDelayMinSec * 1000L, settings.sendDelayMaxSec * 1000L + 1)
           progress { copy(phase = RunPhase.WAITING, text = "等待 ${(wait + 999) / 1000} 秒后发下一个") }
@@ -569,6 +574,9 @@ class Engine(private val repo: Repo, private val scope: CoroutineScope) {
     _browser.value = null
   }
 
+  /** 「查看」页开始被盖住的时间 */
+  @Volatile private var veilSince = 0L
+
   fun reloadBrowser() {
     val state = _browser.value ?: return
     val session = browserSession
@@ -578,7 +586,13 @@ class Engine(private val repo: Repo, private val scope: CoroutineScope) {
       job = scope.launch { doBrowser(state.accountId, state.purpose) }
       return
     }
-    _browser.value = state.copy(phase = BrowserPhase.LOADING, text = "正在刷新…", progress = 0)
+    // 「查看」页刷新后样式会丢，重新盖住等排版
+    val veil = state.purpose == BrowserPurpose.VIEW
+    if (veil) {
+      viewDriver = null
+      veilSince = System.currentTimeMillis()
+    }
+    _browser.value = state.copy(phase = BrowserPhase.LOADING, text = "正在刷新…", progress = 0, veiled = veil)
     scope.launch { runCatching { session.reload() } }
   }
 
@@ -693,7 +707,8 @@ class Engine(private val repo: Repo, private val scope: CoroutineScope) {
     val token = Any()
     browserToken = token
     _browser.value =
-      BrowserState(accountId, account.name, purpose, BrowserPhase.LOADING, text = "正在打开抖音…", progress = 0, interactive = true)
+      BrowserState(accountId, account.name, purpose, BrowserPhase.LOADING, text = "正在打开抖音…", progress = 0, interactive = true, veiled = purpose == BrowserPurpose.VIEW)
+    veilSince = System.currentTimeMillis()
     var session: WebSession? = null
     var h: Host? = null
     var progressJob: Job? = null
@@ -721,7 +736,8 @@ class Engine(private val repo: Repo, private val scope: CoroutineScope) {
       var lastHostHeight = 0
       var lastFocus: android.graphics.RectF? = null
       while (scope.isActive) {
-        delay(POLL_MS)
+        // 「查看」页排版好之前网页被盖住，轮询快一点，排好就马上露出来
+        delay(if (_browser.value?.veiled == true) VEIL_POLL_MS else POLL_MS)
         if (!session.alive) {
           browserState { copy(phase = BrowserPhase.ERROR, text = "网页意外关闭了，点「刷新」重新打开", progress = 100) }
           continue
@@ -729,10 +745,14 @@ class Engine(private val repo: Repo, private val scope: CoroutineScope) {
         val error = session.mainFrameError.value
         if (error != null) {
           readyCount = 0
-          browserState { copy(phase = BrowserPhase.ERROR, text = "网页打不开：$error", progress = 100) }
+          browserState { copy(phase = BrowserPhase.ERROR, text = "网页打不开：$error", progress = 100, veiled = false) }
           continue
         }
         val probe = runCatching { driver.pageState() }.getOrNull() ?: continue
+        // 盖着的网页：要登录 / 验证时必须露出来；等太久也露出来（宁可看电脑版，也别一直转圈）
+        if (_browser.value?.veiled == true && (probe.state == PageState.LOGIN || probe.state == PageState.CHALLENGE || System.currentTimeMillis() - veilSince > VEIL_MAX_MS)) {
+          browserState { copy(veiled = false) }
+        }
         when (probe.state) {
           PageState.LOGIN -> {
             readyCount = 0
@@ -779,14 +799,14 @@ class Engine(private val repo: Repo, private val scope: CoroutineScope) {
               if (zoomedToLogin) h.stage.host.fitWidth()
               if (onReady(account, purpose, driver)) return
             }
-            // 「查看」：每轮都确认一次手机样式（刷新后页面里的样式没了，要重新排），排不成就保持电脑版
-            if (purpose == BrowserPurpose.VIEW && readyCount >= 2) {
+            // 「查看」：一就绪就排成手机样式，之后每轮确认一次（刷新后页面里的样式没了，要重新排），排不成就保持电脑版
+            if (purpose == BrowserPurpose.VIEW) {
               val chat = driver.styleView()
               if (chat != null && viewDriver == null) {
                 viewDriver = driver
                 if (!browserUserMoved) h.stage.host.fitWidth(animate = false)
-                browserState { copy(text = "点会话看聊天记录，返回键回到列表") }
-              } else if (chat == null && viewDriver != null) {
+                browserState { copy(text = VIEW_HINT, veiled = false) }
+              } else if (chat == null && viewDriver != null && readyCount >= 2) {
                 viewDriver = null
                 browserState { copy(text = "已登录。看完点左上角关闭") }
               }
@@ -850,7 +870,7 @@ class Engine(private val repo: Repo, private val scope: CoroutineScope) {
     }
     when (purpose) {
       BrowserPurpose.VIEW -> {
-        browserState { copy(phase = BrowserPhase.READY, text = "已登录。看完点左上角关闭") }
+        browserState { copy(phase = BrowserPhase.READY, text = if (viewDriver != null) VIEW_HINT else "已登录。看完点左上角关闭") }
         return false
       }
       BrowserPurpose.VERIFY -> {
@@ -885,6 +905,10 @@ class Engine(private val repo: Repo, private val scope: CoroutineScope) {
 
   companion object {
     private const val POLL_MS = 1200L
+    private const val VEIL_POLL_MS = 400L
+    /** 「查看」页最多盖这么久，排版还没好就直接显示网页 */
+    private const val VEIL_MAX_MS = 25_000L
+    private const val VIEW_HINT = "点会话看聊天记录，返回键回到列表"
     /** App 登录界面点"获取验证码" / "登录"后最多等多久 */
     private const val LOGIN_WAIT_MS = 15_000L
     private const val OPEN_TIMEOUT_MS = 90_000L
@@ -896,3 +920,6 @@ class Engine(private val repo: Repo, private val scope: CoroutineScope) {
     fun firstLine(e: Throwable): String = (e.message ?: e.javaClass.simpleName).lineSequence().first().trim()
   }
 }
+
+/** 发送接口连续被网关拦下，停止这个账号 */
+private class OddReplyException(message: String) : Exception(message)

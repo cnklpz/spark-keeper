@@ -95,7 +95,16 @@ fun BrowserScreen(browser: BrowserState, model: AppModel, modifier: Modifier = M
     Box(Modifier.fillMaxWidth().height(2.dp).graphicsLayer { alpha = barAlpha }) {
       ProgressBar(browser.progress / 100f, height = 2.dp, track = SparkColors.bg)
     }
-    StageSlot(Modifier.weight(1f).fillMaxWidth(), if (browser.interactive) StageMode.INTERACTIVE else StageMode.VIEW_ONLY)
+    // 排版好之前不放网页占位（网页留在界面后面照常加载），显示骨架；排好后淡入网页
+    androidx.compose.animation.Crossfade(browser.veiled, Modifier.weight(1f).fillMaxWidth(), animationSpec = motionTween(SparkMotion.page), label = "veil") { veiled ->
+      if (veiled) {
+        Column(Modifier.fillMaxSize().background(SparkColors.bg).padding(top = SparkSpace.l)) {
+          app.sparkkeeper.ui.kit.SkeletonRows(count = 9)
+        }
+      } else {
+        StageSlot(Modifier.fillMaxSize(), if (browser.interactive) StageMode.INTERACTIVE else StageMode.VIEW_ONLY)
+      }
+    }
     Divider()
     Row(Modifier.fillMaxWidth().padding(horizontal = SparkSpace.s), verticalAlignment = Alignment.CenterVertically) {
       SparkButton("刷新", { model.reloadBrowser() }, Modifier.weight(1f), kind = ButtonKind.Text, size = ButtonSize.Medium, icon = Icons.Reload, fill = true)

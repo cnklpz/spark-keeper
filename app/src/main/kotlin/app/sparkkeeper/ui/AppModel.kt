@@ -129,6 +129,8 @@ data class BrowserState(
   val interactive: Boolean = true,
   /** 不为 null 时显示 App 自己的手机号登录界面（背后操作网页里的登录表单）；为 null 时显示网页 */
   val nativeLogin: NativeLogin? = null,
+  /** 网页还没排成手机样式：先用占位盖住，不让电脑版页面闪一下 */
+  val veiled: Boolean = false,
 )
 
 enum class LoginStep { PHONE, CODE }

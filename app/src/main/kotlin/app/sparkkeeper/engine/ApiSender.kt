@@ -33,6 +33,10 @@ class ApiSender private constructor(private val api: ImApi) {
     private set
   private val conversations = HashMap<Long, ImApi.Conversation>()
 
+  /** 连续几次收到看不懂的发送回复（网关拦截） */
+  var oddRepliesInARow = 0
+    private set
+
   /** 连续几次被服务端当成没登录 */
   var loginRejectedInARow = 0
     private set
@@ -67,12 +71,14 @@ class ApiSender private constructor(private val api: ImApi) {
       val conv = group ?: conversations[peer] ?: api.createConversation(selfUid, peer).also { conversations[peer] = it }
       api.sendText(conv, text)
       loginRejectedInARow = 0
+      oddRepliesInARow = 0
       SendResult.Sent("api")
     } catch (e: ImApi.NotSentException) {
       loginRejectedInARow = if (e.loginLikely) loginRejectedInARow + 1 else 0
       SendResult.Failed(e.message ?: "没有发出", retryable = e.retryable)
     } catch (e: ImApi.UnknownResultException) {
       loginRejectedInARow = 0
+      oddRepliesInARow = if (e.oddReply) oddRepliesInARow + 1 else 0
       SendResult.Uncertain(e.message ?: "无法确认是否发出")
     } catch (e: CancellationException) {
       throw e
@@ -81,6 +87,14 @@ class ApiSender private constructor(private val api: ImApi) {
       SendResult.Uncertain("发送时出错，无法确认是否发出：${e.message ?: e.javaClass.simpleName}")
     }
   }
+
+  /** 重新读一次自己的资料：确认没登录返回 false，读到了返回 true，读不准返回 null */
+  suspend fun stillLoggedIn(): Boolean? =
+    when (api.fetchSelf()) {
+      is ImApi.SelfResult.Ok -> true
+      is ImApi.SelfResult.NotLoggedIn -> false
+      is ImApi.SelfResult.Unknown -> null
+    }
 
   /** 群聊不能现建会话，用同步时存下的 shortId / ticket */
   private fun groupConversation(friend: Friend): ImApi.Conversation? {

@@ -36,8 +36,11 @@ class ImApi(
    */
   class NotSentException(message: String, val loginLikely: Boolean = false, val retryable: Boolean = false) : Exception(message)
 
-  /** 发送请求已经发出，但拿不到明确结果 */
-  class UnknownResultException(message: String) : Exception(message)
+  /**
+   * 发送请求已经发出，但拿不到明确结果。
+   * [oddReply]：服务端回了不是 protobuf 的东西（JSON / 网页），多半是网关拦下了，可能是登录被踢或风控。
+   */
+  class UnknownResultException(message: String, val oddReply: Boolean = false) : Exception(message)
 
   /** 自己的账号信息 */
   data class Self(val uid: Long, val nickname: String?)
@@ -131,7 +134,7 @@ class ImApi(
       decode(raw.bytes)
     } catch (e: Exception) {
       // 服务端没按 protobuf 回，多半是网关直接挡下（JSON / 网页），按没发出处理会重发，太冒险，记为不确定
-      throw UnknownResultException("发送接口的响应看不懂，无法确认是否发出：${describe(raw)}")
+      throw UnknownResultException("发送接口的响应看不懂，无法确认是否发出：${describe(raw)}", oddReply = true)
     }
     val send = res.send ?: throw UnknownResultException(if (res.statusCode != 0) "发送接口返回错误：${res.errorDesc.ifEmpty { "status=${res.statusCode}" }}" else "发送接口没有返回结果")
     if (res.statusCode != 0 || send.status != 0) {
@@ -356,7 +359,9 @@ class ImApi(
       val json = runCatching { JSONObject(text) }.getOrNull()
       val gist = when {
         raw.bytes.isEmpty() -> "空"
-        json != null -> listOf("status_code", "status_msg", "message", "error_code", "description")
+        // 短 JSON 原样给出（网关的错误回复往往就是 {"code":..,"msg":..} 这种几十字节的东西）
+        json != null && text.length <= 160 -> text.replace(Regex("\\s+"), " ").trim()
+        json != null -> listOf("status_code", "status_msg", "message", "error_code", "description", "code", "msg", "err_no", "err_msg")
           .filter { json.has(it) }.joinToString("，") { "$it=${json.opt(it).toString().take(60)}" }.ifEmpty { "JSON" }
         text.count { it == '\uFFFD' || (it < ' ' && it !in "\r\n\t") } > text.length / 10 ->
           raw.bytes.take(12).joinToString(" ") { "%02x".format(it) } + "…"
